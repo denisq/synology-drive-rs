@@ -1,0 +1,28 @@
+[package]
+name = "synology-drive-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Unofficial, read-only Synology Drive command-line client (reverse-engineered protocol)"
+license = "MIT"
+readme = "README.md"
+keywords = ["synology", "nas", "drive", "sync", "cli"]
+categories = ["command-line-utilities", "network-programming"]
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+getrandom = "0.4.3"
+rpassword = "7.5.5"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[[bin]]
+name = "sdrive"
+path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

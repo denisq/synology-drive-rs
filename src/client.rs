@@ -1,0 +1,527 @@
+//! High-level, **read-only** Drive client.
+//!
+//! Every request goes through [`Client::call`], which refuses any action that is not on the
+//! read-only allow-list below. Upload, delete, move, rename, lock and settings actions exist in
+//! the protocol (see `PROTOCOL.md`) but cannot be sent by this build.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use serde::Serialize;
+
+use crate::channel::{Channel, TlsTrust, scmd};
+use crate::pmap;
+use crate::pobject::PObject;
+
+/// Actions this client is allowed to send. All of them only read server state.
+pub const READ_ONLY_ACTIONS: &[&str] = &[
+    "auth", // creates a session for *this* client (login); never changes files
+    "query_server_info",
+    "query_user_info",
+    "list_team_folder",
+    "list",
+    "list_v2",
+    "list_sync_to_device",
+    "get_file_info",
+    "query_node",
+    "pull_event",
+    "get_max_sync_id",
+    "list_version",
+    "get_quota",
+    "list_node_locking",
+];
+
+/// The client identity sent in `_agent`. We use the same version numbers as the installed
+/// official client (8.2.1 = internal 4.2.1 build 20062) so the server accepts the protocol.
+pub const CLIENT_MAJOR: u64 = 4;
+pub const CLIENT_MINOR: u64 = 2;
+pub const CLIENT_MINI: u64 = 1;
+pub const CLIENT_BUILD: u64 = 20062;
+
+pub struct ConnectOptions {
+    pub host: String,
+    pub port: u16,
+    pub trust: TlsTrust,
+    pub device_uuid: String,
+    pub timeout: Duration,
+    pub trace: bool,
+}
+
+pub struct Client {
+    ch: Channel,
+    opts: ConnectOptions,
+    pub session: String,
+    pub restore_id: String,
+    pub server: Option<PObject>,
+}
+
+impl Client {
+    /// Open a TLS channel. No session yet.
+    pub fn open(opts: ConnectOptions) -> Result<Self> {
+        let mut ch = Channel::connect(&opts.host, opts.port, opts.trust.clone(), opts.timeout)?;
+        ch.trace = opts.trace;
+        Ok(Self {
+            ch,
+            opts,
+            session: String::new(),
+            restore_id: String::new(),
+            server: None,
+        })
+    }
+
+    pub fn peer_cert_signature(&self) -> &[u8] {
+        &self.ch.peer_cert_signature
+    }
+
+    /// Password login (`auth`, command byte 0x12). Returns the new session token.
+    pub fn login(&mut self, user: &str, password: &str, otp: Option<&str>) -> Result<String> {
+        let req = pmap! {
+            "_action" => "auth",
+            "client" => "SynologyDriveClient",
+            "client_type" => "drive",
+            "client_version" => format!("{CLIENT_MAJOR}.{CLIENT_MINOR}.{CLIENT_MINI}-{CLIENT_BUILD}"),
+            "dry_run" => false,
+            "renew_session" => "",
+            "username" => user,
+            "password" => password,
+            "otp" => otp.unwrap_or(""),
+        };
+        let resp = self.ch.request(scmd::AUTH, &req).context("login failed")?;
+        let session = resp.str_or("session", "").to_owned();
+        if session.is_empty() {
+            bail!("login reply had no session");
+        }
+        self.session.clone_from(&session);
+        Ok(session)
+    }
+
+    pub fn use_session(&mut self, session: String, restore_id: String) {
+        self.session = session;
+        self.restore_id = restore_id;
+    }
+
+    fn agent(&self) -> PObject {
+        pmap! {
+            "platform" => "mac",
+            "type" => "drive",
+            "device_uuid" => self.opts.device_uuid.as_str(),
+            "restore_id" => self.restore_id.as_str(),
+            "version" => pmap! {
+                "major" => CLIENT_MAJOR, "minor" => CLIENT_MINOR, "mini" => CLIENT_MINI, "build" => CLIENT_BUILD,
+            },
+        }
+    }
+
+    fn envelope(&self, action: &str, fields: PObject) -> PObject {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut req = pmap! {
+            "@proto" => pmap! {
+                "type" => "header",
+                "body-continue" => false,
+                "date" => now,
+                "version" => pmap! { "major" => 7u64, "minor" => 0u64 },
+            },
+            "_action" => action,
+            "_agent" => self.agent(),
+        };
+        if !self.session.is_empty() {
+            req.insert("session", self.session.as_str());
+        }
+        if let PObject::Map(extra) = fields {
+            for (k, v) in extra {
+                req.insert(&k, v);
+            }
+        }
+        req
+    }
+
+    fn cmd_for(action: &str) -> u8 {
+        match action {
+            "auth" => scmd::AUTH,
+            "query_server_info" => scmd::SERVER_INFO,
+            "list" | "list_v2" | "list_sync_to_device" => scmd::LIST,
+            _ => scmd::REQUEST,
+        }
+    }
+
+    pub fn check_allowed(action: &str) -> Result<()> {
+        if !READ_ONLY_ACTIONS.contains(&action) {
+            bail!("action '{action}' is not on the read-only allow-list; this build never modifies the NAS");
+        }
+        Ok(())
+    }
+
+    /// Send a read-only action and return the response (server errors become `Err`).
+    pub fn call(&mut self, action: &str, fields: PObject) -> Result<PObject> {
+        Self::check_allowed(action)?;
+        let req = self.envelope(action, fields);
+        self.ch
+            .request(Self::cmd_for(action), &req)
+            .with_context(|| format!("action '{action}' failed"))
+    }
+
+    /// Like `call`, but error replies are returned as data (for `raw`).
+    pub fn call_raw(&mut self, action: &str, fields: PObject, cmd: Option<u8>) -> Result<PObject> {
+        Self::check_allowed(action)?;
+        let req = self.envelope(action, fields);
+        self.ch.request_raw(cmd.unwrap_or_else(|| Self::cmd_for(action)), &req)
+    }
+
+    // -- typed helpers -----------------------------------------------------------------------
+
+    pub fn server_info(&mut self) -> Result<ServerInfo> {
+        let r = self.call("query_server_info", pmap! { "get_all" => true })?;
+        if self.restore_id.is_empty() {
+            self.restore_id = r.str_or("database_restore_id", "").to_owned();
+        }
+        let info = ServerInfo::from(&r);
+        self.server = Some(r);
+        Ok(info)
+    }
+
+    pub fn team_folders_all(&mut self) -> Result<Vec<View>> {
+        let r = self.call(
+            "list_team_folder",
+            pmap! { "offset" => 0u64, "limit" => 1000u64, "sort_by" => "name", "sort_direction" => "asc" },
+        )?;
+        Ok(r.get("view_list")
+            .and_then(PObject::as_array)
+            .unwrap_or_default()
+            .iter()
+            .map(View::from)
+            .collect())
+    }
+
+    /// List one directory (Drive path such as `/mydrive/Documents`), following offset pagination.
+    pub fn list_dir(&mut self, path: &str) -> Result<Vec<Node>> {
+        const PAGE: u64 = 1000; // note: `limit: 0` returns an empty page, not "everything"
+        let mut out = Vec::new();
+        loop {
+            let r = self.call(
+                "list",
+                pmap! {
+                    "path" => path,
+                    "list_dir_only" => false,
+                    "merge_local" => false,
+                    "search_criteria" => pmap! {
+                        "offset" => out.len() as u64, "limit" => PAGE, "sort_by" => "name", "sort_direction" => "asc",
+                    },
+                },
+            )?;
+            let page: Vec<Node> = r
+                .get("node_list")
+                .and_then(PObject::as_array)
+                .unwrap_or_default()
+                .iter()
+                .map(Node::from)
+                .collect();
+            let total = r.get("total_count").and_then(PObject::as_u64);
+            let n = page.len();
+            out.extend(page);
+            if n == 0 || total.is_none_or(|t| out.len() as u64 >= t) {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// Metadata of one file or folder (`query_node`).
+    pub fn stat(&mut self, path: &str) -> Result<PObject> {
+        let mut r = self.call("query_node", pmap! { "path" => path })?;
+        r.remove("node").context("reply had no node")
+    }
+
+    /// Head of the change journal for the view containing `path` (e.g. `/mydrive/`).
+    pub fn max_sync_id(&mut self, path: &str) -> Result<u64> {
+        let r = self.call("get_max_sync_id", pmap! { "path" => path })?;
+        r.get("max_sync_id")
+            .and_then(PObject::as_u64)
+            .context("reply had no max_sync_id")
+    }
+
+    /// One window of the change journal: events with `since < sync_id <= next_sync_id`.
+    /// The server scans at most 2000 sync ids per call, so callers loop until `next >= head`.
+    pub fn pull_events(&mut self, path: &str, since: u64) -> Result<(Vec<Event>, u64)> {
+        let r = self.call(
+            "pull_event",
+            pmap! { "path" => path, "sync_id" => since, "recursive" => true },
+        )?;
+        let events = r
+            .get("event_list")
+            .and_then(PObject::as_array)
+            .unwrap_or_default()
+            .iter()
+            .map(Event::from)
+            .collect();
+        let next = r.get("next_sync_id").and_then(PObject::as_u64).unwrap_or(since);
+        Ok((events, next))
+    }
+
+    /// All events after `since` up to the current head (bounded by `max_events`).
+    pub fn changes_since(&mut self, path: &str, since: u64, head: u64, max_events: usize) -> Result<ChangeBatch> {
+        let mut cursor = since;
+        let mut events = Vec::new();
+        let mut truncated = false;
+        while cursor < head {
+            let (mut evs, next) = self.pull_events(path, cursor)?;
+            if next <= cursor {
+                break; // no progress: the server has nothing more for us
+            }
+            if events.len() + evs.len() > max_events {
+                evs.truncate(max_events - events.len());
+                cursor = evs.last().map_or(cursor, |e: &Event| e.sync_id);
+                events.extend(evs);
+                truncated = true;
+                break;
+            }
+            events.extend(evs);
+            cursor = next;
+        }
+        Ok(ChangeBatch {
+            since,
+            until: cursor,
+            events,
+            truncated,
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChangeBatch {
+    pub since: u64,
+    /// Resume from here next time (`--since`).
+    pub until: u64,
+    pub events: Vec<Event>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct Event {
+    pub sync_id: u64,
+    /// `modify` (create or change), `remove`, or `move` (rename/move).
+    pub kind: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    pub file_id: String,
+    pub file_type: String,
+    pub size: u64,
+    pub mtime: u64,
+    pub hash: String,
+    /// Non-empty when the change came from a Drive client session (empty for DSM/SMB/web changes).
+    pub committer_session_id: String,
+}
+
+impl From<&PObject> for Event {
+    fn from(o: &PObject) -> Self {
+        let f = o.get("file");
+        let fv = |k: &str| f.and_then(|f| f.get(k));
+        let to = o.path("destination.path").and_then(PObject::as_str).map(str::to_owned);
+        let path = o
+            .path("source.path")
+            .or_else(|| o.get("path"))
+            .and_then(PObject::as_str)
+            .unwrap_or("")
+            .to_owned();
+        Self {
+            sync_id: o.u64_or("sync_id", 0),
+            kind: o.str_or("type", "").to_owned(),
+            path,
+            to,
+            file_id: id_string(o.get("file_id")),
+            file_type: fv("file_type").and_then(PObject::as_str).unwrap_or("").to_owned(),
+            size: fv("file_size").and_then(PObject::as_u64).unwrap_or(0),
+            mtime: fv("mtime").and_then(PObject::as_u64).unwrap_or(0),
+            hash: fv("file_hash").and_then(PObject::as_str).unwrap_or("").to_owned(),
+            committer_session_id: o.str_or("committer_session_id", "").to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ServerInfo {
+    pub server_name: String,
+    pub host_name: String,
+    pub package_version: String,
+    pub dsm_version: String,
+    pub protocol: String,
+}
+
+impl From<&PObject> for ServerInfo {
+    fn from(r: &PObject) -> Self {
+        let v = |o: Option<&PObject>, k: &str| o.and_then(|x| x.get(k)).and_then(PObject::as_u64).unwrap_or(0);
+        let pkg = r.get("package_version");
+        let dsm = r.get("dsm");
+        Self {
+            server_name: r.str_or("server_alias", "").to_owned(),
+            host_name: r.str_or("host_name", "").to_owned(),
+            package_version: format!(
+                "{}.{}.{}-{}",
+                v(pkg, "major"),
+                v(pkg, "minor"),
+                v(pkg, "mini"),
+                v(pkg, "build")
+            ),
+            dsm_version: format!("{}.{}-{}", v(dsm, "major"), v(dsm, "minor"), v(dsm, "build")),
+            protocol: r
+                .path("@proto.version")
+                .map(|p| format!("{}.{}", v(Some(p), "major"), v(Some(p), "minor")))
+                .unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct View {
+    pub view_id: u64,
+    pub name: String,
+    pub file_id: String,
+    pub can_sync: bool,
+    pub can_download: bool,
+}
+
+impl From<&PObject> for View {
+    fn from(o: &PObject) -> Self {
+        let cap = |k: &str| {
+            o.path(&format!("capabilities.{k}"))
+                .and_then(PObject::as_bool)
+                .unwrap_or(false)
+        };
+        Self {
+            view_id: o.u64_or("view_id", 0),
+            name: o.str_or("name", "").to_owned(),
+            file_id: id_string(o.get("file_id")),
+            can_sync: cap("can_sync"),
+            can_download: cap("can_download"),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Clone)]
+pub struct Node {
+    pub path: String,
+    pub name: String,
+    pub file_type: String,
+    pub size: u64,
+    pub mtime: u64,
+    pub sync_id: u64,
+    pub file_id: String,
+    pub hash: String,
+    pub removed: bool,
+}
+
+impl From<&PObject> for Node {
+    fn from(o: &PObject) -> Self {
+        let file_type = match o.get("file_type").or_else(|| o.get("type")) {
+            Some(PObject::Str(s)) => s.clone(),
+            Some(PObject::Int(n)) => format!("{n}"),
+            _ => String::new(),
+        };
+        Self {
+            path: o.str_or("path", "").to_owned(),
+            name: o.str_or("name", "").to_owned(),
+            file_type,
+            size: o
+                .get("file_size")
+                .or_else(|| o.get("size"))
+                .and_then(PObject::as_u64)
+                .unwrap_or(0),
+            mtime: o
+                .get("mtime")
+                .or_else(|| o.get("modified_time"))
+                .and_then(PObject::as_u64)
+                .unwrap_or(0),
+            sync_id: o.u64_or("sync_id", 0),
+            file_id: id_string(o.get("file_id")),
+            hash: o
+                .get("file_hash")
+                .or_else(|| o.get("hash"))
+                .and_then(PObject::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            removed: o
+                .get("is_removed")
+                .or_else(|| o.get("removed"))
+                .and_then(PObject::as_bool)
+                .unwrap_or(false),
+        }
+    }
+}
+
+impl Node {
+    pub fn is_dir(&self) -> bool {
+        matches!(self.file_type.as_str(), "dir" | "folder")
+    }
+}
+
+/// `file_id` is a decimal string in some replies and an integer in others.
+pub fn id_string(o: Option<&PObject>) -> String {
+    match o {
+        Some(PObject::Str(s)) => s.clone(),
+        Some(PObject::Int(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// A random RFC 4122 v4 UUID for this CLI's device identity.
+pub fn new_uuid() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("OS random generator");
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_actions_are_refused() {
+        for a in [
+            "upload",
+            "batch_remove",
+            "batch_move",
+            "edit_locking_on_node",
+            "update_settings",
+            "unlink_connection",
+        ] {
+            assert!(Client::check_allowed(a).is_err(), "{a}");
+        }
+        assert!(Client::check_allowed("list").is_ok());
+    }
+
+    #[test]
+    fn node_parsing_tolerates_variants() {
+        let n = Node::from(&pmap! { "name" => "a", "file_type" => "dir", "file_id" => 42u64, "file_size" => 0u64 });
+        assert!(n.is_dir());
+        assert_eq!(n.file_id, "42");
+        let n = Node::from(&pmap! { "name" => "b", "type" => "file", "size" => 7u64, "removed" => true });
+        assert_eq!(n.size, 7);
+        assert!(n.removed);
+    }
+
+    #[test]
+    fn event_parsing() {
+        let m = Event::from(&pmap! {
+            "type" => "move", "sync_id" => 5u64, "file_id" => 9u64, "path" => "/a",
+            "source" => pmap!{ "path" => "/a" }, "destination" => pmap!{ "path" => "/b" },
+            "file" => pmap!{ "file_type" => "file", "file_size" => 3u64, "file_hash" => "h" },
+        });
+        assert_eq!(
+            (m.kind.as_str(), m.path.as_str(), m.to.as_deref()),
+            ("move", "/a", Some("/b"))
+        );
+        assert_eq!((m.size, m.file_id.as_str(), m.hash.as_str()), (3, "9", "h"));
+    }
+
+    #[test]
+    fn uuid_shape() {
+        let u = new_uuid();
+        assert_eq!(u.len(), 36);
+        assert_eq!(&u[14..15], "4");
+    }
+}

@@ -1,0 +1,156 @@
+# How the official Synology Drive Client 8.2.1 works on macOS
+
+What this file covers: the official client's processes, local files and status reporting, as
+seen on one Mac (Apple Silicon, client 8.2.1 = internal 4.2.1 build 20062) syncing My Drive in
+**On-demand (File Provider)** mode with a DS220+ (DSM 7.4, Drive Server 4.0.4). Everything here was
+read from copies of the client's files, from its logs, from `lsof`, and from its binaries. Nothing
+in the client's folders was modified.
+
+## 1. Processes
+
+The app bundle in `/Applications` is a launcher. On first start it copies the real app to
+`~/Library/Application Support/SynologyDrive/SynologyDrive.app`, and the processes run from there.
+
+| process | role | sockets (this machine) |
+|---|---|---|
+| `cloud-drive-ui` | Qt 6 tray icon, settings, setup wizard. Talks to the server itself for setup and checks (`proto-ui.cpp`, `CloudStation::*`) | listens on `127.0.0.1:<ui_port>` (`client.conf`, 55948) |
+| `cloud-drive-daemon serve <client.conf>` | the sync engine: workers, long poll, journal pulls, uploads and downloads, local databases | connects to the NAS on 6690 (pool of up to 5 channels); connects to the UI port; listens on another localhost port |
+| `cloud-drive-connect` | `punchd`: QuickConnect lookups, relays, UDP hole punching for access from outside the LAN | listens on `127.0.0.1:<punchd_port>` (55946) |
+| File Provider extension | the macOS `NSFileProviderReplicatedExtension` that backs `~/Library/CloudStorage/SynologyDrive-<name>/`; has its own server channel (`file-provider-lib.log`) | – |
+| `FinderHelper` / `FinderSync.appex` | Finder badges and context menu (classic mode) | listens on `127.0.0.1:1025` |
+| `cloud-drive-eventd` (from `/Applications`) | file system event helper | – |
+
+## 2. Files
+
+All under `~/Library/Application Support/SynologyDrive/`:
+
+| file | contents |
+|---|---|
+| `data/config/client.conf` | paths, `ui_port`, `punchd_port` |
+| `data/certs.pem` | CA bundle |
+| `data/db/sys.sqlite` | `connection_table` (one row per paired server), `session_table` (one row per sync task), `server_view_table` (views the user can see), `system_table` (settings, `device_uuid`, `machine_uuid`, `computer_name`) |
+| `data/db/file-status.sqlite` | `fstatinfo(path, fileType, syncStatus)`: per-path status for Finder badges in **classic** mode (empty in File Provider mode), `lockstatinfo` |
+| `data/db/history.sqlite` | "recently changed" list and notifications shown in the UI |
+| `data/db/filter.sqlite` | selective sync and file filters |
+| `data/session/<id>/db/event-db.sqlite` | the daemon's sync state for task `<id>`: `config_table.sync_id` (**journal cursor**), `event_table` (base state for the three-way merge: path, `syncID`, size, mtime, checksum, inode, ACL…), `server_filter_table`, `local_filter_table`, `recycle_bin_table`, `node_lock_table` |
+| `data/session/<id>/db/file.db` | the **File Provider** database: `items` (one row per file/folder: parent, name, `sync_id`, size, hash, times, xattrs, `contentVersion`, `pinned`), `contents` (staged content versions), `deleted`, `node_lock`, `config.sync_id` (its own cursor) |
+| `data/session/<id>/conf/*.filter` | black/white lists |
+| `log/daemon.log*`, `ui.log`, `file-provider-lib.log`, `cloud-connect.log` | logs (rotated at 5 MB) |
+
+**Security note.** `connection_table.session` holds the server session token in clear text, and
+`daemon.log` prints the whole connection record, token included, each time the daemon looks for a
+connection. Anyone who can read your home folder can act as your Drive client.
+
+### `connection_table` (the pairing)
+
+Key columns: `server_name` (QuickConnect id or address typed by the user), `server_ip`,
+`server_port`, `username`, `session` (token), `ds_id` and `restore_id` (the server database id,
+also `database_restore_id` in `query_server_info`), `use_ssl`, `ssl_allow_untrust`,
+`ssl_signature` (pinned certificate signature, see `PROTOCOL.md` §1), `private_key_pem` /
+`public_key_fingerprint` (RSA pairing, empty here), `linked`, `status`, `error`,
+`package_version` / `major` / `minor` (server Drive package), `conn_mode` (769 here: direct LAN),
+`conn_type`, `host_name`, `domain_name` (QuickConnect direct host), `is_index_home`.
+
+### `session_table` (the sync task)
+
+`share_name` (`home` = My Drive), `remote_path`, `view_id`, `node_id`, `sync_folder` (local path),
+`is_mac_on_demand_sync_enable` (1 = File Provider), `sync_direction`, `conflict_policy`
+(`compare_mtime`), `rename_conflict`, `is_read_only`, `custom_session_name`, `file_id` (root),
+`symbolic_link_path` (the `~/SynologyDrive/<name>` link), node-locking flags, `status`, `error`.
+
+**Can the token be reused for a read-only connection?** Yes, technically: `sdrive --auth official`
+copies `sys.sqlite`, reads the token and the certificate pin, opens its own TLS channel and runs
+read actions. The server accepted it with a different `device_uuid`, and the official client's
+logs showed no reaction. It is a full-power token, though: "read-only" is guaranteed only by
+`sdrive`'s action allow-list, not by the server. The cleaner path is `sdrive login`, which creates
+a separate session (the user types the password; only the resulting token is kept, in the
+Keychain).
+
+## 3. File Provider mode vs. classic sync
+
+| | classic folder sync | On-demand (File Provider) |
+|---|---|---|
+| local folder | any folder, real files | `~/Library/CloudStorage/SynologyDrive-<name>/`, placeholders downloaded on open |
+| who writes files | the daemon | macOS, through the extension; the daemon feeds it |
+| local state | `event-db.sqlite` + `file-status.sqlite` (badges) | `event-db.sqlite` + `file.db` (File Provider items) |
+| status counts in the tray | computed by the daemon | asked from the File Provider extension (`FileProviderController::GetSyncInfo`) |
+
+In File Provider mode there are **two cursors**: the daemon's (`event-db.sqlite`) and the File
+Provider database's (`file.db`). On this machine the daemon was at the server head (2971426) while
+`file.db` was at 2971404: 13 server changes are newer than the File Provider cursor. Whether that
+is normal laziness (macOS asks the extension for changes when it needs them) or a real lag cannot
+be told from the outside. `sdrive status` shows both numbers.
+
+## 4. Where the tray's "Processing N files" comes from, and why it goes stale
+
+The UI thread `DaemonStatusMonitor::run` polls each task about once per second. For File Provider
+tasks it calls `FileProviderController::GetSyncInfo(session, a, b, c)` and, **only if the call
+succeeds**, stores the results into the status object fields `file_provider`, `synced_count` and
+`syncing_count` (seen in the disassembly: a negative return code branches straight to the error
+log and skips the three assignments). `TrayUpdator` then renders those fields.
+
+So when `GetSyncInfo` fails, the previous numbers stay on screen indefinitely. This machine's
+`ui.log` contains:
+
+```
+[ERROR] file-provider-controller.cpp(542): Failed to get file provider's syncing info with session #1
+```
+
+about 12 800 times between 2026-11-19 and 2026-12-01 (about 11 900 on 2026-11-23 alone; still
+about once a second today), while the daemon at the same time logs `Syncer event pool is now
+empty` and has its cursor at the server head. The extension's own log shows its server channel
+breaking (`channel.cpp(911): bio error is set to -3`, 253 times from 2026-11-16 to 2026-11-25) and
+the UI logs `channel error while connecting to server` / `stream error while receiving
+encrypt_channel response` for its own checks.
+
+**Conclusion.** "15 files processing" for days is a frozen counter: the last value the UI got from
+the File Provider extension before the UI↔extension query started failing. It does not mean
+15 files are waiting. The trustworthy signals are the journal cursors compared with the server
+head, which is what `sdrive status` prints. Fixes worth trying, in order: restart the File Provider
+extension (quit the client, `killall` the extension, start the client), then remove and re-add the
+domain. Recreating the whole sync task should not be necessary for this symptom.
+
+## 5. The 5 November "Unlinked connection" event
+
+```
+14:59:04 wizard-utility.cpp(492): Server protocol version 70
+14:59:06 protocol-ui.cpp(353): ProDSGetSvrAuth: … channel error while converting SSL channel.
+14:59:06 wizard-utility.cpp(143): session auth fail: ERR_SSL_VERIFY_FAIL
+14:59:06 wizard-utility.cpp(146): verify connection by fingerprint is success || user choose not to use ssl
+14:59:12 wizard-utility.cpp(194): Server '<nas>' index-home migration state: yes
+14:59:34 selective-sync-dialog.cpp: exclude sub-path '/Backup', '/Home'; suffix filter '*.tmp'
+15:00:04 wizard-utility.cpp(608): Unlinked connection #0 (server '<qc-id>') since the client no longer syncs it; server-side token wiped
+15:00:04 client-manager.cpp(2197): quit cloud station
+16:15:13 main.cpp(681): ===== Synology Drive Client UI (build-20062) startup =====
+```
+
+Reading: the setup wizard was running (a new pairing). The certificate check first failed
+(`ERR_SSL_VERIFY_FAIL`, the pinned signature did not match), then the user accepted the
+certificate by fingerprint. At the end of the wizard, the UI found a connection that no task used
+any more (`#0`, an in-memory id: database ids start at 1) and called the server to **wipe that
+pairing's token** (`unlink_connection`). That is cleanup of the *previous* pairing, done by the
+client itself. It is not what broke syncing; it is what the client does after you recreate a task.
+An earlier run on 2026-09-11 logged the same family of messages: `Wizard cancelled. the token
+should be wiped on server.`
+
+Two things worth knowing from this:
+
+1. Both re-pairings in the log (2026-09-11 and 2026-11-05) started with a certificate mismatch. If the DSM certificate changes
+   (renewal, new default certificate), the pin in `ssl_signature` no longer matches and every
+   channel fails TLS until the user accepts the new certificate. A client that handled this more
+   clearly ("your NAS certificate changed") would avoid some of the recreate cycles.
+2. The daemon logs `Action 'remove_session': Removing all sessions currently in the registry` /
+   `unlink daemon` on 2026-11-13, 2026-11-19 and 2026-12-01: the UI tells the daemon to drop its
+   tasks and reload them (client restarts or settings changes). Those are local and do not touch
+   the server token.
+
+## 6. Other observations
+
+- The daemon tries the QuickConnect public address first and gets `channel error while connecting
+  to server` when the router doesn't forward 6690, then succeeds on the LAN address (`conn-finder`
+  "SmartDNS" stage). When both fail (laptop away, NAS asleep) the long poller falls back to
+  `pull_event` and logs `Failed to long poll event … (code: -2)` thousands of times.
+- `blacklist-wrapper.cpp: Failed to load BlackList config` (4 621 times) in the extension log: the
+  extension cannot read `session/1/conf/blacklist.filter`, probably a sandbox path issue. Harmless
+  for syncing but noisy.
+- `ProDSGetSvrAuth: Fail to open channel <public-ip>:56534` in `udc-manager` (usage statistics).

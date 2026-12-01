@@ -1,0 +1,137 @@
+# `sdrive`: a headless, scriptable Synology Drive client
+
+What this file covers: the product design of the command-line client, the full command set it is
+heading for, and which parts exist today (phase 1, read-only) versus later phases.
+
+Synology ships no command-line or headless Drive client. Linux servers, NAS-to-NAS jobs, CI runners
+and anyone who wants to script their Drive have only the GUI (or WebDAV/SMB, which bypass Drive's
+versioning, journal and conflict handling). `sdrive` aims to be that missing client: one static
+binary, honest status, JSON everywhere, safe defaults.
+
+## Principles
+
+1. **Never surprise the server.** Read-only until the user opts in. Every write path has
+   `--dry-run`, and destructive operations (delete, overwrite) need an explicit flag.
+2. **Truthful status.** Status comes from the server journal (`sync_id`) compared with local
+   state, never from a counter that can go stale.
+3. **Scriptable.** `--json` on every command, stable field names, meaningful exit codes, no
+   prompts when stdin is not a terminal.
+4. **Secrets stay secret.** Passwords are never stored; session tokens go to the OS credential
+   store; traces redact secrets.
+5. **Coexists with the official client** until it can replace it (separate session, separate
+   state folder, never touches the official client's files).
+
+## Global options
+
+| option | meaning |
+|---|---|
+| `--json` | JSON output (one document; `changes --follow` prints one JSON event per line) |
+| `--auth own\|official\|auto` | which session to use: `sdrive login`'s, the official client's (read from a copy of its DB), or own-then-official (default) |
+| `--trace` | print every request/reply with secrets redacted |
+| `--profile <name>` *(planned)* | several NAS / accounts |
+
+Paths are Drive paths: `/mydrive/...` (My Drive) and `/team-folders/<name>/...`. A path without
+that prefix means `/mydrive/<path>`.
+
+## Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | success; for `status`: everything up to date |
+| 1 | error (network, not found, bad arguments…) |
+| 2 | `status`: there is pending work (server changes not pulled, task error) |
+| 3 | authentication problem: session invalid, expired or wiped; run `sdrive login` |
+| 4 *(planned)* | `sync`: conflicts were found and left for the user |
+
+## Commands
+
+Status column: **now** = implemented and tested live (phase 1); **P2** = needs download (one-way
+sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
+
+### Account and server
+
+| command | status | description |
+|---|---|---|
+| `sdrive login [--host H] [--port 6690] [--user U] [--otp CODE] [--accept-cert]` | now | Password login (`auth`). Shows the NAS certificate and asks to pin it (accepted automatically if it matches the official client's pin). Stores the token in the Keychain (macOS, via `security -i` on stdin) or Secret Service (Linux, `secret-tool`); settings in `~/.config/synology-drive-rs/profile.json`. |
+| `sdrive logout` | now | Forget the local token and profile. *(planned: also end the session on the server)* |
+| `sdrive info` | now | Server name, Drive Server and DSM versions, user, My Drive journal head, team folders. |
+| `sdrive doctor` | P2 | Connectivity and TLS check, certificate change detection, clock skew, QuickConnect vs LAN path, official client's health (same facts as `status`). |
+
+### Browsing (read-only, safe)
+
+| command | status | description |
+|---|---|---|
+| `sdrive ls [PATH] [-l] [--bytes]` | now | List a folder (paginates through `total_count`). `-l`: type, size, mtime (UTC), sync id. |
+| `sdrive stat PATH` | now | One node: size, mtime, sync id, file id, MD5, privilege, lock. |
+| `sdrive tree PATH [--depth N]` | P2 | Recursive listing (uses `list_sync_to_device` when available). |
+| `sdrive find PATH --name GLOB --newer DATE` | P2 | Server-side `search_file`. |
+| `sdrive versions PATH` | P2 | `list_version`: history of a file. |
+| `sdrive du PATH` | P2 | Sizes per folder. |
+
+### Change journal
+
+| command | status | description |
+|---|---|---|
+| `sdrive changes [--since N\|official\|head] [--path P] [--max N]` | now | Events after a sync id (`modify`, `remove`, `move a -> b`), with the cursor to resume from. `official` starts at the official client's cursor. |
+| `sdrive changes --follow [--interval S]` | now | Keep polling (`pull_event`) and print new events. |
+| `sdrive watch PATH --exec CMD` | P2 | Run a command per change (uses `long_poll` with sdrive's own session, so it doesn't compete with the official client). |
+
+### Status
+
+| command | status | description |
+|---|---|---|
+| `sdrive status` | now | For each official sync task: server journal head, daemon cursor, File Provider cursor, list of server changes not yet pulled, staged local content, and log facts (stale tray counter, broken File Provider channel). Exit 2 if anything is pending. |
+| `sdrive status --own` | P2/P3 | The same for `sdrive`'s own sync pairs, plus local changes not yet uploaded. |
+
+### Transfer
+
+| command | status | description |
+|---|---|---|
+| `sdrive get PATH [DEST] [-r]` | P2 | Download files or folders (resumable, MD5-checked against `file_hash`). Never overwrites unless `--force`. |
+| `sdrive cat PATH` | P2 | Stream a file to stdout. |
+| `sdrive put LOCAL PATH [--dry-run]` | P3 | Upload (dedup via `refer`, resumable, delta later). Refuses to overwrite a newer server version unless `--force`. |
+| `sdrive mkdir / mv / rm` | P3 | With `--dry-run`; `rm` moves to the Drive recycle bin, never hard-deletes. |
+
+### Sync
+
+| command | status | description |
+|---|---|---|
+| `sdrive sync pull LOCAL REMOTE [--dry-run]` | P2 | One-way mirror server → local folder, driven by the journal (first run: full listing; then `pull_event` from the saved cursor). |
+| `sdrive sync LOCAL REMOTE [--dry-run] [--conflict newer\|keep-both\|server\|local\|ask]` | P3 | Two-way sync with a three-way merge (base state in sdrive's own SQLite, never the official client's). Default conflict policy `keep-both` (rename the loser like the official client: `name (conflict copy …).ext`). |
+| `sdrive sync status [PAIR]` | P3 | Truthful per-pair state: cursor vs head, local scan backlog, conflicts. |
+| `sdrive service install\|uninstall\|start\|stop\|logs` | P3 | Run the configured sync pairs in the background: a `launchd` agent on macOS (`~/Library/LaunchAgents`), a `systemd --user` unit on Linux. Status through `sdrive status --own` or a local socket. |
+
+### Debugging
+
+| command | status | description |
+|---|---|---|
+| `sdrive raw ACTION ['{json fields}'] [--cmd HEX]` | now | Send one action from the read-only allow-list and print the reply (secrets redacted). Write actions are refused before connecting. |
+
+## Configuration and state (planned layout)
+
+```
+~/.config/synology-drive-rs/profile.json   host, port, user, device uuid, certificate pin
+~/.config/synology-drive-rs/pairs.toml     sync pairs, filters, conflict policy      (P3)
+~/.local/state/synology-drive-rs/<pair>/   sdrive's own journal cursor + base-state DB  (P2/P3)
+Keychain / Secret Service                  session token (service "synology-drive-rs")
+```
+
+## Safety rules built into phase 1
+
+- Allow-list of read actions in `client.rs` (`READ_ONLY_ACTIONS`); the encoder refuses to send
+  file content.
+- The official client's databases and logs are copied to a private temporary folder and opened
+  read-only; the copy is deleted afterwards.
+- The official token is only sent over TLS with the official client's certificate pin.
+- `sdrive` never sends `connect`, `long_poll`, `unlink_connection` or `remove_session`.
+
+## Examples
+
+```sh
+sdrive info
+sdrive ls -l /mydrive/Documents
+sdrive stat "/team-folders/photo/2026/IMG_0001.jpg"
+sdrive changes --since head --follow              # live feed of changes
+sdrive --json changes --since 2971000 | jq '.batch.events[] | select(.kind=="remove")'
+sdrive status; echo "exit $?"                     # 0 = official client up to date, 2 = pending
+```

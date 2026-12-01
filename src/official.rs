@@ -1,0 +1,343 @@
+//! Read-only access to the official Synology Drive Client's local state.
+//!
+//! Nothing in the official client's folder is ever opened for writing: the SQLite files (with
+//! their `-wal`/`-shm` companions) and the logs are first copied to a private temporary folder,
+//! and the copies are opened read-only. The copies are deleted when the snapshot is dropped.
+
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::Serialize;
+
+pub fn data_dir() -> PathBuf {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    home.join("Library/Application Support/SynologyDrive")
+}
+
+pub struct Snapshot {
+    dir: PathBuf,
+    src: PathBuf,
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Snapshot {
+    pub fn take() -> Result<Self> {
+        let src = data_dir();
+        if !src.join("data/db/sys.sqlite").exists() {
+            bail!("official client data not found at {}", src.display());
+        }
+        let mut rnd = [0u8; 6];
+        getrandom::fill(&mut rnd).ok();
+        let tag: String = rnd.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("synology-drive-rs-{tag}"));
+        fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(Self { dir, src })
+    }
+
+    /// Copy `rel` (and its `-wal`/`-shm` files) and open the copy read-only.
+    fn open_db(&self, rel: &str) -> Result<Option<Connection>> {
+        let from = self.src.join(rel);
+        if !from.exists() {
+            return Ok(None);
+        }
+        let flat = rel.replace('/', "_");
+        let to = self.dir.join(&flat);
+        for suffix in ["", "-wal", "-shm"] {
+            let f = PathBuf::from(format!("{}{suffix}", from.display()));
+            if f.exists() {
+                fs::copy(&f, format!("{}{suffix}", to.display())).with_context(|| format!("copy {}", f.display()))?;
+            }
+        }
+        let c = Connection::open_with_flags(&to, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            .with_context(|| format!("open copy of {rel}"))?;
+        Ok(Some(c))
+    }
+
+    /// Copy a log file and return its text (lossy UTF-8).
+    fn read_log(&self, name: &str) -> Option<String> {
+        let from = self.src.join("log").join(name);
+        let to = self.dir.join(format!("log_{name}"));
+        fs::copy(&from, &to).ok()?;
+        fs::read(&to).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+
+    pub fn connection(&self) -> Result<OfficialConnection> {
+        let db = self.open_db("data/db/sys.sqlite")?.context("sys.sqlite missing")?;
+        let c = db
+            .query_row(
+                "SELECT id, server_name, server_ip, server_port, host_name, username, session, restore_id,
+                        ssl_signature, ssl_allow_untrust, use_ssl, linked, status, error, package_version,
+                        major, minor, conn_type, protocol_version
+                 FROM connection_table ORDER BY id LIMIT 1",
+                [],
+                |r| {
+                    Ok(OfficialConnection {
+                        id: r.get(0)?,
+                        server_name: r.get(1)?,
+                        server_ip: r.get(2)?,
+                        server_port: r.get(3)?,
+                        host_name: r.get(4)?,
+                        username: r.get(5)?,
+                        session: r.get(6)?,
+                        restore_id: r.get(7)?,
+                        ssl_signature: r.get(8)?,
+                        ssl_allow_untrust: r.get::<_, i64>(9)? != 0,
+                        use_ssl: r.get::<_, i64>(10)? != 0,
+                        linked: r.get::<_, i64>(11)? != 0,
+                        status: r.get(12)?,
+                        error: r.get(13)?,
+                        server_build: r.get(14)?,
+                        server_major: r.get(15)?,
+                        server_minor: r.get(16)?,
+                        conn_type: r.get(17)?,
+                        protocol_version: r.get(18)?,
+                    })
+                },
+            )
+            .optional()?
+            .context("the official client has no connection configured")?;
+        Ok(c)
+    }
+
+    pub fn sessions(&self) -> Result<Vec<OfficialSession>> {
+        let db = self.open_db("data/db/sys.sqlite")?.context("sys.sqlite missing")?;
+        let mut st = db.prepare(
+            "SELECT id, conn_id, share_name, remote_path, view_id, node_id, status, error, sync_folder,
+                    is_mac_on_demand_sync_enable, custom_session_name, file_id, is_read_only, sync_direction,
+                    conflict_policy
+             FROM session_table ORDER BY id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(OfficialSession {
+                id: r.get(0)?,
+                conn_id: r.get(1)?,
+                share_name: r.get(2)?,
+                remote_path: r.get(3)?,
+                view_id: r.get::<_, i64>(4)? as u64,
+                node_id: r.get::<_, i64>(5)? as u64,
+                status: r.get(6)?,
+                error: r.get(7)?,
+                sync_folder: r.get(8)?,
+                file_provider: r.get::<_, i64>(9)? != 0,
+                name: r.get(10)?,
+                file_id: r.get(11)?,
+                read_only: r.get::<_, i64>(12)? != 0,
+                sync_direction: r.get(13)?,
+                conflict_policy: r.get(14)?,
+                local: LocalCursor::default(),
+            })
+        })?;
+        let mut out: Vec<OfficialSession> = rows.collect::<std::result::Result<_, _>>()?;
+        for s in &mut out {
+            s.local = self.local_cursor(s.id)?;
+        }
+        Ok(out)
+    }
+
+    fn local_cursor(&self, session_id: i64) -> Result<LocalCursor> {
+        let mut lc = LocalCursor::default();
+        let base = format!("data/session/{session_id}/db");
+        if let Some(db) = self.open_db(&format!("{base}/event-db.sqlite"))? {
+            lc.daemon_sync_id = config_u64(&db, "config_table", "sync_id");
+            lc.daemon_pending_events = db
+                .query_row("SELECT count(*) FROM event_table", [], |r| r.get::<_, i64>(0))
+                .ok()
+                .map(|n| n as u64);
+        }
+        if let Some(db) = self.open_db(&format!("{base}/file.db"))? {
+            lc.file_provider_sync_id = config_u64(&db, "config", "sync_id");
+            lc.file_provider_items = db
+                .query_row("SELECT count(*) FROM items", [], |r| r.get::<_, i64>(0))
+                .ok()
+                .map(|n| n as u64);
+            lc.file_provider_pending_contents = db
+                .query_row("SELECT count(*) FROM contents", [], |r| r.get::<_, i64>(0))
+                .ok()
+                .map(|n| n as u64);
+        }
+        Ok(lc)
+    }
+
+    /// Facts from the logs that explain what the tray icon shows.
+    pub fn log_facts(&self) -> LogFacts {
+        let mut f = LogFacts::default();
+        if let Some(ui) = self.read_log("ui.log") {
+            for line in ui.lines() {
+                if line.contains("Failed to get file provider's syncing info") {
+                    f.ui_fp_info_failures += 1;
+                    f.ui_fp_info_last_failure = timestamp(line);
+                    f.ui_fp_info_first_failure
+                        .get_or_insert_with(|| timestamp(line).unwrap_or_default());
+                }
+                if line.contains("Unlinked connection") {
+                    f.unlink_events.push(redact_line(line));
+                }
+            }
+        }
+        if let Some(d) = self.read_log("daemon.log") {
+            for line in d.lines() {
+                if line.contains("Syncer event pool is now empty") {
+                    f.daemon_last_idle = timestamp(line);
+                }
+                if let Some(i) = line.find("sync_id to ") {
+                    f.daemon_last_cursor_update = timestamp(line);
+                    f.daemon_last_cursor = line[i + 11..]
+                        .trim_end_matches(|c: char| !c.is_ascii_digit())
+                        .parse()
+                        .ok();
+                }
+                if line.contains("[ERROR]") {
+                    f.daemon_last_error = Some(redact_line(line));
+                }
+            }
+        }
+        if let Some(fp) = self.read_log("file-provider-lib.log") {
+            for line in fp.lines().filter(|l| l.contains("bio error")) {
+                f.file_provider_channel_errors += 1;
+                f.file_provider_last_channel_error = timestamp(line);
+            }
+        }
+        f
+    }
+}
+
+fn config_u64(db: &Connection, table: &str, key: &str) -> Option<u64> {
+    db.query_row(&format!("SELECT value FROM {table} WHERE key = ?1"), [key], |r| {
+        r.get::<_, String>(0)
+    })
+    .ok()
+    .and_then(|v| v.trim().parse().ok())
+}
+
+fn timestamp(line: &str) -> Option<String> {
+    line.get(..19)
+        .filter(|t| t.as_bytes().get(10) == Some(&b'T'))
+        .map(str::to_owned)
+}
+
+/// Logs contain session tokens, DS ids and certificate signatures: mask long hex runs.
+pub fn redact_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut String| {
+        if run.chars().filter(char::is_ascii_hexdigit).count() >= 24 {
+            out.push_str("<redacted>");
+        } else {
+            out.push_str(run);
+        }
+        run.clear();
+    };
+    for ch in line.chars() {
+        if ch.is_ascii_hexdigit() || (ch == ':' && !run.is_empty()) {
+            run.push(ch);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(ch);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+#[derive(Debug)]
+pub struct OfficialConnection {
+    pub id: i64,
+    pub server_name: String,
+    pub server_ip: String,
+    pub server_port: u16,
+    pub host_name: String,
+    pub username: String,
+    pub session: String,
+    pub restore_id: String,
+    pub ssl_signature: String,
+    pub ssl_allow_untrust: bool,
+    pub use_ssl: bool,
+    pub linked: bool,
+    pub status: i64,
+    pub error: i64,
+    pub server_build: i64,
+    pub server_major: i64,
+    pub server_minor: i64,
+    pub conn_type: i64,
+    pub protocol_version: i64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OfficialSession {
+    pub id: i64,
+    pub conn_id: i64,
+    pub share_name: String,
+    pub remote_path: String,
+    pub view_id: u64,
+    pub node_id: u64,
+    pub status: i64,
+    pub error: i64,
+    pub sync_folder: String,
+    pub file_provider: bool,
+    pub name: String,
+    pub file_id: String,
+    pub read_only: bool,
+    pub sync_direction: i64,
+    pub conflict_policy: String,
+    pub local: LocalCursor,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct LocalCursor {
+    /// Cursor of the sync daemon (`session/N/db/event-db.sqlite`, `config_table.sync_id`).
+    pub daemon_sync_id: Option<u64>,
+    pub daemon_pending_events: Option<u64>,
+    /// Cursor of the File Provider database (`session/N/db/file.db`, `config.sync_id`).
+    pub file_provider_sync_id: Option<u64>,
+    pub file_provider_items: Option<u64>,
+    pub file_provider_pending_contents: Option<u64>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct LogFacts {
+    pub ui_fp_info_failures: u64,
+    pub ui_fp_info_first_failure: Option<String>,
+    pub ui_fp_info_last_failure: Option<String>,
+    pub daemon_last_idle: Option<String>,
+    pub daemon_last_cursor: Option<u64>,
+    pub daemon_last_cursor_update: Option<String>,
+    pub daemon_last_error: Option<String>,
+    pub file_provider_channel_errors: u64,
+    pub file_provider_last_channel_error: Option<String>,
+    pub unlink_events: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_tokens_and_signatures() {
+        let l = "session:0123456789abcdef0123456789abcdef, ssl_signature:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99, port:6690";
+        let r = redact_line(l);
+        assert!(!r.contains("0123456789abcdef"), "{r}");
+        assert!(!r.contains("aa:bb:cc"), "{r}");
+        assert!(r.contains("port:6690"));
+    }
+
+    #[test]
+    fn timestamps() {
+        assert_eq!(
+            timestamp("2026-12-01T23:37:49 (27319:13600) [INFO] x").as_deref(),
+            Some("2026-12-01T23:37:49")
+        );
+        assert_eq!(timestamp("garbage"), None);
+    }
+}
