@@ -10,7 +10,7 @@ headless Drive client; this project is building one, starting with a strictly **
 > Server 4.0.4). It comes with **no warranty**. The current version only reads from your NAS, but
 > use it knowingly. Feedback, bug reports and pull requests are very welcome.
 
-## What works today (phase 1, read-only)
+## What works today (phases 1 and 2: never writes to the NAS)
 
 ```console
 $ sdrive info
@@ -27,6 +27,14 @@ $ sdrive changes --since 2971419
   2971422  modify  /mydrive/notes.sh  (4.0K)
   2971425  remove  /mydrive/old.log
 5 change(s) after sync_id 2971419 (now at 2971426); resume with --since 2971426
+
+$ sdrive pull /mydrive/Books ~/SynologyDriveTest/Books
+mkdir   Radical Candor/
+get     Radical Candor/Radical Candor.epub  (4.7M, new)
+done: 4 file(s) downloaded (26M), 4 MD4-verified, 4 folder(s) created, 0 moved to .trash, 0 renamed, 0 failed; cursor 2960654
+
+$ sdrive verify ~/SynologyDriveTest/Books
+/mydrive/Books: server has 4 file(s) and 4 folder(s); local copy matches 4 file(s) (26M) by size, MD4 and mtime, and 4 folder(s); 0 different, 0 missing
 
 $ sdrive status        # is the official client really up to date?
 Task "Home"  /mydrive/  ->  ~/Library/CloudStorage/SynologyDrive-Home/
@@ -45,6 +53,11 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
 - `changes`: the server's change journal after any `sync_id`, with `--follow`.
 - `status`: compares the official client's local databases with the server's journal and tells you
   what is really pending, including why the tray counter can be stuck.
+- `pull REMOTE LOCAL`: one-way mirror of a server folder into a local test folder
+  (`~/SynologyDriveTest/...`), with `--dry-run`, size/count limits, MD4 verification, server
+  mtimes, a state database, per-file resume after interruption, and nothing ever deleted locally
+  (it goes to `.trash`). `--watch` keeps following the server's change journal; `--once` applies it
+  once. `verify LOCAL` re-checks a mirror against the server.
 - `--json` on every command, exit codes for scripts (see [CLI.md](CLI.md)).
 - Without `sdrive login`, the tool can reuse the official client's session (it copies its database
   and opens the copy read-only). Requests are limited to an allow-list of read actions.

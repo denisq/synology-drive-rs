@@ -9,6 +9,7 @@ use serde_json::json;
 
 use synology_drive_rs::channel::{self, TlsTrust};
 use synology_drive_rs::client::{self, Client, ConnectOptions, Event};
+use synology_drive_rs::mirror::{self, Action, DestKind, DestPolicy, Mirror, Outcome, StateDb};
 use synology_drive_rs::pobject::PObject;
 use synology_drive_rs::{errors, fmt, official, profile};
 
@@ -107,6 +108,43 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         show: usize,
     },
+    /// Mirror a server folder into a local TEST folder (one-way, server -> local; never writes to the NAS).
+    Pull {
+        /// Server folder, e.g. /mydrive/Books or /team-folders/photo/2020.
+        remote: String,
+        /// Local destination: a new or empty folder under ~/SynologyDriveTest (or an existing sdrive mirror).
+        local: std::path::PathBuf,
+        /// Show exactly what would be downloaded, created or moved to .trash, and stop.
+        #[arg(long)]
+        dry_run: bool,
+        /// Refuse when the plan has more files than this (or the folder has more entries than 10x this).
+        #[arg(long, default_value_t = 2000)]
+        max_files: usize,
+        /// Refuse when the plan would download more than this (e.g. 500M, 2G).
+        #[arg(long, default_value = "2G", value_parser = parse_size)]
+        max_bytes: u64,
+        /// After the initial mirror, keep applying server changes from the journal.
+        #[arg(long)]
+        watch: bool,
+        /// Polling interval for --watch when long polling is not available (official session).
+        #[arg(long, default_value_t = 30)]
+        interval: u64,
+        /// Allow a destination outside ~/SynologyDriveTest (the official sync folders stay forbidden).
+        #[arg(long)]
+        allow_any_dest: bool,
+        /// With an existing mirror: only apply journal changes since the saved cursor, then exit
+        /// (no full scan). Fast incremental update for cron jobs.
+        #[arg(long)]
+        once: bool,
+        /// Testing: rewind the saved cursor to this sync id before applying the journal.
+        #[arg(long, hide = true)]
+        from_cursor: Option<u64>,
+    },
+    /// Check a mirror: recompute every local file's MD4 and compare with the server's file_hash.
+    Verify {
+        /// Local mirror folder created by `sdrive pull`.
+        local: std::path::PathBuf,
+    },
     /// Debug: send one allow-listed, read-only action with JSON fields and print the reply.
     Raw {
         action: String,
@@ -115,7 +153,25 @@ enum Cmd {
         /// Override the command byte (hex, e.g. 01).
         #[arg(long, value_parser = parse_u8)]
         cmd: Option<u8>,
+        /// Write any file content in the reply to this local file (must not exist yet).
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
     },
+}
+
+fn parse_size(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last().map(|c| c.to_ascii_uppercase()) {
+        Some('K') => (&s[..s.len() - 1], 1u64 << 10),
+        Some('M') => (&s[..s.len() - 1], 1 << 20),
+        Some('G') => (&s[..s.len() - 1], 1 << 30),
+        Some('T') => (&s[..s.len() - 1], 1 << 40),
+        _ => (s, 1),
+    };
+    let n: f64 = num
+        .parse()
+        .map_err(|_| format!("bad size {s:?} (examples: 500M, 2G)"))?;
+    Ok((n * mult as f64) as u64)
 }
 
 fn parse_u8(s: &str) -> Result<u8, String> {
@@ -203,6 +259,7 @@ fn connect(cli: &Cli) -> Result<Session> {
                 trace: cli.trace,
             })?;
             client.use_session(token, String::new());
+            client.own_session = true;
             return Ok(Session { client, source: "own" });
         }
         if cli.auth == AuthSource::Own {
@@ -305,15 +362,56 @@ fn run(cli: &Cli) -> Result<i32> {
             interval,
         } => changes(cli, since, path, *max, *follow, *interval),
         Cmd::Status { show } => status(cli, *show),
-        Cmd::Raw { action, fields, cmd } => {
+        Cmd::Pull {
+            remote,
+            local,
+            dry_run,
+            max_files,
+            max_bytes,
+            watch,
+            interval,
+            allow_any_dest,
+            once,
+            from_cursor,
+        } => pull(
+            cli,
+            &PullOpts {
+                remote: remote.clone(),
+                local: local.clone(),
+                dry_run: *dry_run,
+                max_files: *max_files,
+                max_bytes: *max_bytes,
+                watch: *watch,
+                interval: *interval,
+                allow_any_dest: *allow_any_dest,
+                once: *once,
+                from_cursor: *from_cursor,
+            },
+        ),
+        Cmd::Verify { local } => verify(cli, local),
+        Cmd::Raw {
+            action,
+            fields,
+            cmd,
+            out,
+        } => {
             let j: serde_json::Value = serde_json::from_str(fields).context("fields must be a JSON object")?;
             let f = PObject::from_json(&j).map_err(anyhow::Error::msg)?;
             if !matches!(f, PObject::Map(_)) {
                 bail!("fields must be a JSON object");
             }
-            Client::check_allowed(action)?;
+            if !client::OWN_SESSION_ONLY.contains(&action.as_str()) {
+                Client::check_allowed(action)?;
+            }
             let mut s = connect(cli)?;
-            let r = s.client.call_raw(action, f, *cmd)?;
+            let r = match out {
+                Some(o) => {
+                    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(o)?;
+                    let _ = cmd;
+                    s.client.call_sink(action, f, &mut file)?
+                }
+                None => s.client.call_raw(action, f, *cmd)?,
+            };
             print_json(&channel::redact(&r).to_json())?;
             Ok(EXIT_OK)
         }
@@ -705,9 +803,329 @@ fn opt(v: Option<u64>) -> String {
     v.map_or_else(|| "-".into(), |v| v.to_string())
 }
 
+// ---------------------------------------------------------------------------------------------
+// pull / verify (phase 2)
+// ---------------------------------------------------------------------------------------------
+
+struct PullOpts {
+    remote: String,
+    local: std::path::PathBuf,
+    dry_run: bool,
+    max_files: usize,
+    max_bytes: u64,
+    watch: bool,
+    interval: u64,
+    allow_any_dest: bool,
+    once: bool,
+    from_cursor: Option<u64>,
+}
+
+fn home_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME").map(Into::into).unwrap_or_default()
+}
+
+fn dest_policy(allow_any: bool) -> DestPolicy {
+    let home = home_dir();
+    let mut forbidden = vec![home.join("SynologyDrive"), home.join("Library/CloudStorage")];
+    if let Ok(snap) = official::Snapshot::take()
+        && let Ok(sessions) = snap.sessions()
+    {
+        forbidden.extend(
+            sessions
+                .into_iter()
+                .filter(|s| !s.sync_folder.is_empty())
+                .map(|s| s.sync_folder.into()),
+        );
+    }
+    DestPolicy {
+        test_root: home.join("SynologyDriveTest"),
+        home,
+        allow_any,
+        forbidden,
+    }
+}
+
+fn absolute(p: &std::path::Path) -> Result<std::path::PathBuf> {
+    Ok(if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(p)
+    })
+}
+
+fn run_id() -> String {
+    let t = mirror::unix_secs(std::time::SystemTime::now());
+    fmt::utc(t).replace([' ', ':'], "-")
+}
+
+fn print_plan(plan: &mirror::Plan) {
+    for a in &plan.actions {
+        match a {
+            Action::Mkdir { rel } => println!("mkdir   {rel}/"),
+            Action::Download { entry, reason } => {
+                println!("get     {}  ({}, {reason})", entry.rel, fmt::size(entry.size))
+            }
+            Action::Trash { rel, reason } => println!("trash   {rel}  ({reason})"),
+            Action::Keep { .. } => {}
+        }
+    }
+}
+
+fn pull(cli: &Cli, o: &PullOpts) -> Result<i32> {
+    let remote = drive_path(&o.remote);
+    let dest = absolute(&o.local)?;
+    let policy = dest_policy(o.allow_any_dest);
+    let kind = mirror::check_destination(&dest, &remote, &policy)?;
+    let mut s = connect(cli)?;
+    let root = s
+        .client
+        .stat(&remote)
+        .with_context(|| format!("cannot open {remote} on the server"))?;
+    if client::Node::from(&root).file_type != "dir" {
+        bail!("{remote} is not a folder (pull mirrors folders)");
+    }
+    if o.once || o.from_cursor.is_some() {
+        if kind != DestKind::Ours {
+            bail!("--once / --from-cursor need an existing mirror; run a full `sdrive pull` first");
+        }
+        let db = StateDb::open(&dest)?;
+        if let Some(c) = o.from_cursor {
+            db.set_cursor(c)?;
+        }
+        let mut m = Mirror {
+            dest: dest.clone(),
+            db,
+            client: &mut s.client,
+            run_id: run_id(),
+            verbose: !cli.json,
+        };
+        return watch(cli, &mut m, &remote, o);
+    }
+    // Journal head first: anything that changes while we list is replayed by --watch / next pull.
+    let head = s.client.max_sync_id(&remote)?;
+    let mut skipped = Vec::new();
+    let remote_tree = mirror::walk(&mut s.client, &remote, o.max_files.saturating_mul(10), &mut skipped)?;
+    for sk in &skipped {
+        eprintln!("warning: skipping {sk}");
+    }
+    let state_rows = if kind == DestKind::Ours {
+        StateDb::open(&dest)?.all()?
+    } else {
+        Default::default()
+    };
+    let plan = mirror::plan_full(&remote_tree, &state_rows, |rel| mirror::local_info(&dest, rel));
+    let over_limit = plan.download_files > o.max_files || plan.download_bytes > o.max_bytes;
+
+    if o.dry_run || over_limit {
+        if cli.json {
+            print_json(
+                &json!({ "remote": remote, "local": dest, "head": head, "dry_run": true, "over_limit": over_limit, "plan": plan }),
+            )?;
+        } else {
+            print_plan(&plan);
+            eprintln!(
+                "plan for {remote} -> {}: {} file(s) to download ({}), {} folder(s) to create, {} to move to .trash, {} unchanged",
+                dest.display(),
+                plan.download_files,
+                fmt::size(plan.download_bytes),
+                plan.mkdir,
+                plan.trash,
+                plan.unchanged
+            );
+        }
+        if over_limit {
+            bail!(
+                "the plan exceeds the limits (--max-files {}, --max-bytes {}); pick a smaller folder or raise them",
+                o.max_files,
+                fmt::size(o.max_bytes)
+            );
+        }
+        return Ok(EXIT_OK);
+    }
+
+    std::fs::create_dir_all(&dest)?;
+    let db = StateDb::open(&dest)?;
+    if kind == DestKind::New {
+        db.set_meta("remote_root", &remote)?;
+        db.set_meta("created", &mirror::unix_secs(std::time::SystemTime::now()).to_string())?;
+    }
+    db.set_meta("auth", s.source)?;
+    let mut m = Mirror {
+        dest: dest.clone(),
+        db,
+        client: &mut s.client,
+        run_id: run_id(),
+        verbose: !cli.json,
+    };
+    let mut out = Outcome::default();
+    m.apply(&plan, &mut out)?;
+    m.db.set_cursor(head)?;
+    report(cli, &remote, &dest, head, &out)?;
+    if !o.watch {
+        return Ok(if out.failed.is_empty() { EXIT_OK } else { EXIT_ERROR });
+    }
+    if o.once {
+        return Ok(EXIT_OK);
+    }
+    watch(cli, &mut m, &remote, o)
+}
+
+fn report(cli: &Cli, remote: &str, dest: &std::path::Path, cursor: u64, out: &Outcome) -> Result<()> {
+    if cli.json {
+        return print_json(&json!({ "remote": remote, "local": dest, "cursor": cursor, "result": out }));
+    }
+    eprintln!(
+        "done: {} file(s) downloaded ({}), {} MD4-verified, {} folder(s) created, {} moved to .trash, {} renamed, {} failed; cursor {cursor}",
+        out.downloaded,
+        fmt::size(out.bytes),
+        out.verified_md4,
+        out.created_dirs,
+        out.trashed,
+        out.renamed,
+        out.failed.len()
+    );
+    Ok(())
+}
+
+fn watch(cli: &Cli, m: &mut Mirror<'_>, remote: &str, o: &PullOpts) -> Result<i32> {
+    let base = mirror::view_relative(remote);
+    let long_poll = m.client.own_session;
+    if !o.once && !cli.json {
+        eprintln!(
+            "watching {remote} ({}); Ctrl-C to stop",
+            if long_poll {
+                "long poll".to_owned()
+            } else {
+                format!(
+                    "polling every {}s; log in with `sdrive login` for long poll",
+                    o.interval
+                )
+            }
+        );
+    }
+    loop {
+        let cursor = m.db.cursor()?.unwrap_or(0);
+        let head = m.client.max_sync_id(remote)?;
+        if head > cursor {
+            let batch = m.client.changes_since(remote, cursor, head, 100_000)?;
+            let mut out = Outcome::default();
+            let bytes: u64 = batch.events.iter().filter(|e| e.kind == "modify").map(|e| e.size).sum();
+            if bytes > o.max_bytes {
+                bail!(
+                    "the next batch would download {} (> --max-bytes); run `sdrive pull` to review",
+                    fmt::size(bytes)
+                );
+            }
+            mirror::apply_events(m, remote, &base, &batch.events, o.max_files, &mut out)?;
+            m.db.set_cursor(batch.until)?;
+            if o.once || out.downloaded + out.trashed + out.renamed + out.created_dirs + out.failed.len() > 0 {
+                report(cli, remote, &m.dest, batch.until, &out)?;
+            }
+            if o.once {
+                return Ok(if out.failed.is_empty() { EXIT_OK } else { EXIT_ERROR });
+            }
+            continue;
+        }
+        if o.once {
+            report(cli, remote, &m.dest, cursor, &Outcome::default())?;
+            return Ok(EXIT_OK);
+        }
+        if long_poll {
+            match m.client.long_poll(remote, cursor, 60) {
+                Ok(_) => {}
+                Err(e) => {
+                    eprintln!("warning: long poll failed ({e:#}); polling instead");
+                    std::thread::sleep(Duration::from_secs(o.interval.max(5)));
+                }
+            }
+        } else {
+            std::thread::sleep(Duration::from_secs(o.interval.max(5)));
+        }
+    }
+}
+
+fn verify(cli: &Cli, local: &std::path::Path) -> Result<i32> {
+    let dest = absolute(local)?;
+    if !dest.join(mirror::STATE_DIR).join("state.sqlite").exists() {
+        bail!("{} is not an sdrive mirror", dest.display());
+    }
+    let db = StateDb::open(&dest)?;
+    let remote = db.meta("remote_root")?.context("mirror has no remote_root")?;
+    let mut s = connect(cli)?;
+    let mut skipped = Vec::new();
+    let tree = mirror::walk(&mut s.client, &remote, usize::MAX, &mut skipped)?;
+    let (mut ok, mut bad, mut missing, mut bytes) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
+    let mut dirs = 0;
+    for e in &tree {
+        let p = dest.join(&e.rel);
+        if e.is_dir {
+            if p.is_dir() {
+                dirs += 1
+            } else {
+                missing.push(format!("{}/", e.rel))
+            }
+            continue;
+        }
+        let Ok(data) = std::fs::read(&p) else {
+            missing.push(e.rel.clone());
+            continue;
+        };
+        let h = mirror::md4_hex(&data);
+        let mtime = mirror::local_info(&dest, &e.rel).map(|l| l.mtime).unwrap_or(0);
+        if data.len() as u64 == e.size && h == e.hash && mtime == e.mtime {
+            ok.push(e.rel.clone());
+            bytes += e.size;
+        } else {
+            bad.push(format!(
+                "{} (size {}/{}, md4 {}, mtime {}/{})",
+                e.rel,
+                data.len(),
+                e.size,
+                if h == e.hash { "ok" } else { "DIFFERENT" },
+                mtime,
+                e.mtime
+            ));
+        }
+    }
+    let files = tree.iter().filter(|e| !e.is_dir).count();
+    let good = bad.is_empty() && missing.is_empty();
+    if cli.json {
+        print_json(&json!({
+            "remote": remote, "local": dest, "server_files": files, "server_folders": tree.len() - files,
+            "matching_files": ok.len(), "matching_folders": dirs, "bytes": bytes,
+            "mismatched": bad, "missing": missing, "ok": good,
+        }))?;
+    } else {
+        for b in &bad {
+            println!("DIFF     {b}");
+        }
+        for m in &missing {
+            println!("MISSING  {m}");
+        }
+        println!(
+            "{remote}: server has {files} file(s) and {} folder(s); local copy matches {} file(s) ({}) by size, MD4 and mtime, and {dirs} folder(s); {} different, {} missing",
+            tree.len() - files,
+            ok.len(),
+            fmt::size(bytes),
+            bad.len(),
+            missing.len()
+        );
+    }
+    Ok(if good { EXIT_OK } else { EXIT_PENDING })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::drive_path;
+    use super::{drive_path, parse_size};
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("500M"), Ok(500 << 20));
+        assert_eq!(parse_size("2g"), Ok(2 << 30));
+        assert_eq!(parse_size("1.5K"), Ok(1536));
+        assert_eq!(parse_size("123"), Ok(123));
+        assert!(parse_size("lots").is_err());
+    }
 
     #[test]
     fn paths() {

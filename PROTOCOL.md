@@ -169,13 +169,15 @@ Allow-listed in `sdrive` (read-only) and confirmed live unless marked otherwise:
 | `list_team_folder` | `offset`, `limit` (**must be > 0**), `sort_by`, `sort_direction` | `view_list[]`: `view_id`, `name`, `file_id`, `capabilities{…}`, `enable_versioning`, `keep_versions`, `disable_download`. My Drive is **not** in this list |
 | `list` | `path`, `list_dir_only`, `merge_local`, `search_criteria{offset, limit, sort_by, sort_direction}` | `node_list[]`, `total_count` |
 | `query_node` | `path` | `node{…}` (same fields as a list entry, plus `node_locking`) |
-| `get_max_sync_id` | `path` or `view_id` | `max_sync_id` (journal head of that view) |
+| `get_max_sync_id` | `path` or `view_id` | `max_sync_id`: for a view root the journal head; **for a sub-folder, the newest sync id inside that subtree** (e.g. 2960654 for a folder last changed long ago, while the view head was 2971426) |
 | `pull_event` | `path`, `sync_id`, `recursive` | `event_list[]`, `next_sync_id` (section 7) |
 | `get_file_info` | `path: "id:<file_id>"` | `node{…}`; with a plain path: `0x7000 "This API must have node id"` |
+| `download` | `path: "id:<file_id>"`, `sync_id: 0`, `file: {offset: 0}` | metadata + content inline (section 6, Download) |
+| `resume_get_token` | same fields as `download` | `resume_token` (32 hex). Tokens are single-use; see Download |
 | `list_sync_to_device`, `list_v2`, `list_version`, `get_quota`, `list_node_locking` | see prior art | allow-listed but **not yet exercised** (`long_poll` deliberately not allow-listed, see §7) |
 
 A **node** (list entry) has **[live]**: `name`, `path`, `file_type` (`file`/`dir`), `file_size`,
-`file_hash` (32 hex, MD5 judging by length), `mtime` and `access_time` (Unix seconds), `sync_id`,
+`file_hash` (32 hex: the **MD4** of the content, see below), `mtime` and `access_time` (Unix seconds), `sync_id`,
 `max_id`, `change_id`, `node_id`, `file_id` (decimal string), `parent_id`, `permanent_link`,
 `is_removed`, `exec_bit`, `mac_attribute_hash/size`, `unix_perm_uid/gid/mode`, `syno_acl`,
 `syno_acl_hash`, `share_priv_*`, `privilege` (`read-write`, …), `capabilities{can_read, can_write,
@@ -187,16 +189,44 @@ can_delete, can_rename, can_share, can_sync, can_lock, …}`.
 `get_and_lock`, `lock_file`, `request_unlock`, `edit_label_on_node`, `edit_star_on_node`, sharing
 (`create_advance_sharing`, `update_sharing`, …), `update_settings`, `unlink_connection`,
 `remove_session`.
-Read actions not tried yet: `download`, `resume_download`, `batch_download`, `list_trash`,
+Read actions not tried yet: `batch_download`, `list_trash`,
 `list_lock_under_path`, `list_node_ancestor`, `get_view`, `search_file`, `recent`,
 `list_shared_with_me`, `pull_node_locking_event`, `get_thumbnail`.
 
-### Download (phase 2, from prior art, not yet verified)
+### Download [live, phase 2]
 
-`download` with `path: "id:<file_id>"`, `sync_id`, and `file: {offset: 0}` returns the file's
-metadata with the content inline at `file.data` as a tag-`30` binary (or `43` binary_ex with a
-hash). Files over 512 KiB use resumable tokens (`GetResumeDownloadToken` /
-`ContinueResumeDownload`). Delta downloads set `file.is_delta` **[prior]**.
+```json
+→ { "_action": "download", "path": "id:<file_id>", "sync_id": 0, "file": { "offset": 0 } }
+← { "path": "/Books/a.epub", "file_id": "…", "file_type": "file", "sync_id": …, "max_id": …,
+    "parent_id": "…", "permanent_link": "…",
+    "file": { "data": <tag 30: u64 length + raw bytes>, "size": 7549623,
+              "hash": "<md4 hex>", "is_delta": 0, "refer": 0 },
+    "exec_bit": {…}, "unix_perm": {…}, "synology_acl": {…}, "share_priv": {…} }
+```
+
+- The content is **inline in the reply**, at `file.data`, as one binary value; the decoder streams
+  it to disk while it parses the rest of the map. Tested up to 48 MB per file (410 MB in one run).
+  Files over 512 KiB need nothing special.
+- The reply has **no mtime**: take it from the listing (`mtime`) or the event (`file.mtime`).
+- **`file_hash` / `file.hash` is the MD4 of the content.** Shown by the empty file
+  (`31d6cfe0d16ae931b73c59d7e0c089c0` = MD4("")) and checked on every file downloaded since
+  (~60 files, 0 mismatches); MD5 never matched. Hashing is rsync heritage (`RSRollingChecksum`,
+  `rsapi`). `sdrive` checks MD4 while streaming and again in `sdrive verify`.
+- **`file.offset` is ignored** by `download`: the server always sends the whole file.
+- **Resume.** The daemon's resumable path (`DownloadRemoteHandler::GetResumeDownloadToken` /
+  `ContinueResumeDownload`) first sends `resume_get_token` (same fields) and gets a
+  `resume_token`, then repeats the download with `_resume_token` and `file.offset`. Live tries
+  with `resume_download`/`download` + `resume_token` + `file.offset` still returned the whole file.
+  A reused token gave `0xb001 "invalid resume_token"`, and repeating with the local file's
+  `file.hash` gave `0x8004 "Repeated download request, are you download hash-mismatch?"`. Byte-level
+  resume is therefore **not working yet**; `sdrive` resumes per file (a `.part` file plus the state
+  DB; completed files are never fetched again).
+- **`0x8004` also appears** when the same file is downloaded again within a few seconds on the same
+  session. A retry after a short pause on a new channel succeeds.
+- The server sometimes **closes the TLS connection in the middle of a file** (seen once in
+  ~15 runs). Reconnecting with the same session and retrying the file works.
+- `is_delta: 1` replies (rsync-style deltas against a local base) only happen when the client
+  offers a base. `sdrive` never offers one, so it always gets whole files.
 
 ### Upload (phase 3, from prior art, not yet verified)
 
@@ -251,6 +281,8 @@ Replies carry `error: {code, reason, action}` **[live]**. Codes seen live:
 |---|---|---|
 | `0x7000` (28672) | `This API must have node id`, `Unsupport path format.`, `Path format is wrong.` | malformed request |
 | `0x8001` (32769) | `access but no entry` | no such file or folder |
+| `0x8004` (32772) | `Repeated download request, are you download hash-mismatch?` | same file downloaded again too soon, or the offered hash equals the server's |
+| `0xb001` (45057) | `invalid resume_token` | resume token unknown or already used |
 
 From the prior art (not re-checked): `0x1002` wrong password, `0x100D` 2FA required, `0x2002`
 access denied, `0x4001` invalid session, `0x4002` session expired, `0x4003` session wiped.
@@ -266,7 +298,8 @@ reply; it was removed from the allow-list.
 | My Drive | "the home view" via `view_id` | not in `list_team_folder`; address it as `/mydrive/` |
 | Paths | `view_id` + path, or `id:<file_id>` | also `/mydrive/...` and `/team-folders/<name>/...` without `view_id` |
 | `get_file_info` | by `view_id` + path | needs `id:<file_id>` ("must have node id") |
-| Content hash field | `hash` | `file_hash` |
+| Content hash field | `hash` | `file_hash`, and it is **MD4** of the content |
+| Download resume | offset/tokens | `file.offset` ignored by `download`; token flow not reproduced yet |
 | Events | typed by `is_removed`, `rename.opt`, `file_op` | `type`: `modify` / `remove` / `move`, with `source`/`destination` |
 | `pull_event` paging | not described | fixed 2000-id windows, loop on `next_sync_id` |
 | `0x8001` | "feature unavailable (alt)" | "access but no entry" = not found |
@@ -279,8 +312,8 @@ reply; it was removed from the allow-list.
    but was not run without the user).
 2. Whether a session can be restricted to read-only, and whether the server ties a token to the
    `device_uuid` or `restore_id` (it did not reject a different `device_uuid`).
-3. `long_poll` semantics with two pollers on one session.
-4. `download`: body framing for files > 512 KiB, `binary_ex` hash algorithm, delta format.
+3. `long_poll` reply and timing on a session of our own (implemented, waiting for a password login to test).
+4. Byte-level download resume (`resume_get_token` + `resume_download` field layout) and the delta download format.
 5. Upload delta format (`rsapi` signatures) and the exact deduplication rules.
 6. The meaning of `committer_session_id` (it looks like a Drive client session id; could be used
    to tell "my own change coming back" from foreign changes).

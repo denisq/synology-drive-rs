@@ -5,6 +5,7 @@ pub mod channel;
 pub mod client;
 pub mod errors;
 pub mod fmt;
+pub mod mirror;
 pub mod official;
 pub mod pobject;
 pub mod profile;

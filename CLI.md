@@ -39,7 +39,7 @@ that prefix means `/mydrive/<path>`.
 |---|---|
 | 0 | success; for `status`: everything up to date |
 | 1 | error (network, not found, bad arguments…) |
-| 2 | `status`: there is pending work (server changes not pulled, task error) |
+| 2 | `status`: there is pending work (server changes not pulled, task error); `verify`: differences found |
 | 3 | authentication problem: session invalid, expired or wiped; run `sdrive login` |
 | 4 *(planned)* | `sync`: conflicts were found and left for the user |
 
@@ -87,7 +87,7 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 
 | command | status | description |
 |---|---|---|
-| `sdrive get PATH [DEST] [-r]` | P2 | Download files or folders (resumable, MD5-checked against `file_hash`). Never overwrites unless `--force`. |
+| `sdrive get PATH [DEST] [-r]` | P2+ | Download single files or folders ad hoc (MD4-checked against `file_hash`). Never overwrites unless `--force`. |
 | `sdrive cat PATH` | P2 | Stream a file to stdout. |
 | `sdrive put LOCAL PATH [--dry-run]` | P3 | Upload (dedup via `refer`, resumable, delta later). Refuses to overwrite a newer server version unless `--force`. |
 | `sdrive mkdir / mv / rm` | P3 | With `--dry-run`; `rm` moves to the Drive recycle bin, never hard-deletes. |
@@ -96,7 +96,10 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 
 | command | status | description |
 |---|---|---|
-| `sdrive sync pull LOCAL REMOTE [--dry-run]` | P2 | One-way mirror server → local folder, driven by the journal (first run: full listing; then `pull_event` from the saved cursor). |
+| `sdrive pull REMOTE LOCAL [--dry-run] [--max-files N] [--max-bytes SIZE]` | **now** | One-way mirror of a server folder into a local **test** folder: full listing, plan, download (MD4-verified while streaming, mtimes set), trash instead of delete, state DB at `LOCAL/.sdrive/state.sqlite`. Re-running only fetches what changed; an interrupted run resumes per file. |
+| `sdrive pull … --watch [--interval S]` | **now** | After the mirror, follow the change journal: downloads new/changed files, applies server renames/moves as local renames (no re-download when the local copy is intact), moves server deletions to `LOCAL/.trash/<run>/`. Long poll with an own session (`sdrive login`), polling otherwise. |
+| `sdrive pull … --once` | **now** | Apply only the journal since the saved cursor and exit (fast incremental update for cron). |
+| `sdrive verify LOCAL` | **now** | Re-list the server folder and compare every local file by size, MD4 and mtime. Exit 2 on any difference. |
 | `sdrive sync LOCAL REMOTE [--dry-run] [--conflict newer\|keep-both\|server\|local\|ask]` | P3 | Two-way sync with a three-way merge (base state in sdrive's own SQLite, never the official client's). Default conflict policy `keep-both` (rename the loser like the official client: `name (conflict copy …).ext`). |
 | `sdrive sync status [PAIR]` | P3 | Truthful per-pair state: cursor vs head, local scan backlog, conflicts. |
 | `sdrive service install\|uninstall\|start\|stop\|logs` | P3 | Run the configured sync pairs in the background: a `launchd` agent on macOS (`~/Library/LaunchAgents`), a `systemd --user` unit on Linux. Status through `sdrive status --own` or a local socket. |
@@ -106,6 +109,14 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 | command | status | description |
 |---|---|---|
 | `sdrive raw ACTION ['{json fields}'] [--cmd HEX]` | now | Send one action from the read-only allow-list and print the reply (secrets redacted). Write actions are refused before connecting. |
+
+## Phase-2 safety rules (`pull`)
+
+- Nothing is written to the NAS: `download` and `resume_get_token` are the only additions to the allow-list (the token is a temporary server-side transfer handle; no file changes). `long_poll` is only sent on `sdrive`'s own session.
+- The destination must be a sub-folder of `~/SynologyDriveTest/` (override with `--allow-any-dest`). It must be new, empty, or an existing `sdrive` mirror of the **same** remote folder. Anything under `~/Library`, the official client's sync folders and `~/SynologyDrive` is always refused.
+- Nothing is deleted: server deletions, local edits that would be overwritten, and items in the way are moved to `LOCAL/.trash/<run>/`.
+- Limits: `--max-files 2000` and `--max-bytes 2G` by default; the plan is shown and the run refused when it is bigger.
+- Every downloaded file is written to `.sdrive/tmp/<id>.part`, checked (size + MD4), given the server mtime, then renamed into place.
 
 ## Configuration and state (planned layout)
 

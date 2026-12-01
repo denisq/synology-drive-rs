@@ -94,7 +94,7 @@ impl Channel {
 
         // 1. Ask for TLS in clear text, then 2. run the TLS handshake on the same socket.
         tcp.write_all(&frame(scmd::SSL, &pmap! { "_action" => "encrypt_channel" })?)?;
-        let resp = recv_one(&mut tcp, false)?;
+        let resp = recv_one(&mut tcp, false, &mut None)?;
         check_error(&resp).context("server refused encrypt_channel")?;
 
         let seen = Arc::new(Mutex::new(Vec::new()));
@@ -125,6 +125,11 @@ impl Channel {
         })
     }
 
+    pub fn set_read_timeout(&mut self, t: Duration) -> Result<()> {
+        self.io.get_ref().sock.set_read_timeout(Some(t))?;
+        Ok(())
+    }
+
     /// Send one request and return the (merged) response, turning `{"error":…}` into an `Err`.
     pub fn request(&mut self, cmd: u8, obj: &PObject) -> Result<PObject> {
         let resp = self.request_raw(cmd, obj)?;
@@ -134,6 +139,12 @@ impl Channel {
 
     /// Like `request` but returns error responses as data.
     pub fn request_raw(&mut self, cmd: u8, obj: &PObject) -> Result<PObject> {
+        self.request_sink(cmd, obj, None)
+    }
+
+    /// Send a request whose reply may carry file content (tag 0x30/0x43): the bytes are streamed
+    /// into `sink` while the rest of the reply is decoded. Error replies are returned as data.
+    pub fn request_sink(&mut self, cmd: u8, obj: &PObject, mut sink: Option<&mut dyn Write>) -> Result<PObject> {
         if self.trace {
             eprintln!(">> cmd={cmd:#04x} {}", redact(obj).to_json());
         }
@@ -141,7 +152,7 @@ impl Channel {
         let w = self.io.get_mut();
         w.write_all(&bytes)?;
         w.flush()?;
-        let resp = recv_merged(&mut self.io, self.trace)?;
+        let resp = recv_merged(&mut self.io, self.trace, &mut sink)?;
         if self.trace {
             eprintln!("<< {}", redact(&resp).to_json());
         }
@@ -149,10 +160,13 @@ impl Channel {
     }
 }
 
-fn recv_one<R: Read>(r: &mut R, trace: bool) -> Result<PObject> {
+fn recv_one<R: Read>(r: &mut R, trace: bool, sink: &mut Option<&mut dyn Write>) -> Result<PObject> {
     loop {
-        // File content is never requested by this client; if any arrives it is skipped, not stored.
-        let obj = pobject::decode(r, None)?;
+        // File content goes to `sink` when given, otherwise it is read and discarded.
+        let obj = match sink {
+            Some(w) => pobject::decode(r, Some(&mut **w))?,
+            None => pobject::decode(r, None)?,
+        };
         if obj.get("type").and_then(PObject::as_str) == Some("keep_alive") {
             if trace {
                 eprintln!("<< keep_alive");
@@ -169,11 +183,11 @@ fn body_continue(o: &PObject) -> bool {
         .unwrap_or(false)
 }
 
-fn recv_merged<R: Read>(r: &mut R, trace: bool) -> Result<PObject> {
-    let mut obj = recv_one(r, trace)?;
+fn recv_merged<R: Read>(r: &mut R, trace: bool, sink: &mut Option<&mut dyn Write>) -> Result<PObject> {
+    let mut obj = recv_one(r, trace, sink)?;
     let mut more = body_continue(&obj);
     while more {
-        let part = recv_one(r, trace)?;
+        let part = recv_one(r, trace, sink)?;
         more = body_continue(&part);
         merge_continuation(&mut obj, part);
     }
@@ -373,7 +387,7 @@ mod tests {
             &mut wire,
         )
         .unwrap();
-        let got = recv_merged(&mut wire.as_slice(), false).unwrap();
+        let got = recv_merged(&mut wire.as_slice(), false, &mut None).unwrap();
         assert_eq!(
             got.get("items"),
             Some(&PObject::Array(vec![1u64.into(), 2u64.into(), 3u64.into()]))

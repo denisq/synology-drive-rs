@@ -4,6 +4,7 @@
 //! read-only allow-list below. Upload, delete, move, rename, lock and settings actions exist in
 //! the protocol (see `PROTOCOL.md`) but cannot be sent by this build.
 
+use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -29,7 +30,15 @@ pub const READ_ONLY_ACTIONS: &[&str] = &[
     "list_version",
     "get_quota",
     "list_node_locking",
+    // Phase 2: reading file content. The reply streams the bytes; nothing changes on the NAS.
+    "download",
+    // Resumable download: asks the server for a temporary transfer token (no file is changed).
+    "resume_get_token",
+    "resume_download",
 ];
+
+/// Allowed only on this CLI's own session, so it never competes with the official client's poller.
+pub const OWN_SESSION_ONLY: &[&str] = &["long_poll"];
 
 /// The client identity sent in `_agent`. We use the same version numbers as the installed
 /// official client (8.2.1 = internal 4.2.1 build 20062) so the server accepts the protocol.
@@ -52,6 +61,8 @@ pub struct Client {
     opts: ConnectOptions,
     pub session: String,
     pub restore_id: String,
+    /// True when the session was created by this CLI (`sdrive login`), false when borrowed.
+    pub own_session: bool,
     pub server: Option<PObject>,
 }
 
@@ -65,8 +76,23 @@ impl Client {
             opts,
             session: String::new(),
             restore_id: String::new(),
+            own_session: false,
             server: None,
         })
+    }
+
+    /// Replace the channel with a fresh one (same server, trust and session). Needed after an
+    /// error in the middle of a reply, which leaves the old stream out of sync.
+    pub fn reconnect(&mut self) -> Result<()> {
+        let mut ch = Channel::connect(
+            &self.opts.host,
+            self.opts.port,
+            self.opts.trust.clone(),
+            self.opts.timeout,
+        )?;
+        ch.trace = self.opts.trace;
+        self.ch = ch;
+        Ok(())
     }
 
     pub fn peer_cert_signature(&self) -> &[u8] {
@@ -165,9 +191,20 @@ impl Client {
 
     /// Like `call`, but error replies are returned as data (for `raw`).
     pub fn call_raw(&mut self, action: &str, fields: PObject, cmd: Option<u8>) -> Result<PObject> {
-        Self::check_allowed(action)?;
+        if !(self.own_session && OWN_SESSION_ONLY.contains(&action)) {
+            Self::check_allowed(action)?;
+        }
         let req = self.envelope(action, fields);
         self.ch.request_raw(cmd.unwrap_or_else(|| Self::cmd_for(action)), &req)
+    }
+
+    /// Like `call_raw`, streaming any file content of the reply into `sink`.
+    pub fn call_sink(&mut self, action: &str, fields: PObject, sink: &mut dyn Write) -> Result<PObject> {
+        Self::check_allowed(action)?;
+        let req = self.envelope(action, fields);
+        let r = self.ch.request_sink(Self::cmd_for(action), &req, Some(sink))?;
+        crate::channel::check_error(&r).with_context(|| format!("action '{action}' failed"))?;
+        Ok(r)
     }
 
     // -- typed helpers -----------------------------------------------------------------------
@@ -241,6 +278,53 @@ impl Client {
             .context("reply had no max_sync_id")
     }
 
+    /// Download a whole file by id, streaming the content into `sink`.
+    /// Note: the server ignores `file.offset` here and always sends the complete file.
+    pub fn download_to(&mut self, file_id: &str, sink: &mut dyn Write) -> Result<Downloaded> {
+        let r = self.call_sink(
+            "download",
+            pmap! { "path" => format!("id:{file_id}"), "sync_id" => 0u64, "file" => pmap! { "offset" => 0u64 } },
+            sink,
+        )?;
+        let f = r
+            .get("file")
+            .context("download reply has no file (not a regular file?)")?;
+        let len = match f.get("data") {
+            Some(PObject::Binary { len }) | Some(PObject::BinaryEx { len, .. }) => *len,
+            _ => 0,
+        };
+        Ok(Downloaded {
+            size: f.u64_or("size", len),
+            received: len,
+            hash: f.str_or("hash", "").to_owned(),
+            sync_id: r.u64_or("sync_id", 0),
+            path: r.str_or("path", "").to_owned(),
+        })
+    }
+
+    /// Block until the journal under `path` moves past `sync_id`, or `timeout` seconds pass.
+    /// Only on this CLI's own session (never competes with the official client's long poll).
+    /// Returns true when the server reported a change.
+    pub fn long_poll(&mut self, path: &str, sync_id: u64, timeout: u64) -> Result<bool> {
+        if !self.own_session {
+            bail!("long_poll needs this CLI's own session (`sdrive login`)");
+        }
+        let req = self.envelope(
+            "long_poll",
+            pmap! {
+                "timeout" => timeout,
+                "subscribe" => vec![pmap! { "path" => path, "sync_id" => sync_id, "recursive" => true }],
+            },
+        );
+        self.ch.set_read_timeout(Duration::from_secs(timeout + 30))?;
+        let r = self.ch.request(scmd::REQUEST, &req);
+        self.ch.set_read_timeout(self.opts.timeout)?;
+        let r = r.context("long_poll failed")?;
+        Ok(r.get("changes")
+            .and_then(PObject::as_array)
+            .is_some_and(|c| !c.is_empty()))
+    }
+
     /// One window of the change journal: events with `since < sync_id <= next_sync_id`.
     /// The server scans at most 2000 sync ids per call, so callers loop until `next >= head`.
     pub fn pull_events(&mut self, path: &str, since: u64) -> Result<(Vec<Event>, u64)> {
@@ -286,6 +370,18 @@ impl Client {
             truncated,
         })
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct Downloaded {
+    /// Size announced by the server.
+    pub size: u64,
+    /// Bytes actually received.
+    pub received: u64,
+    /// Server content hash (MD4, hex).
+    pub hash: String,
+    pub sync_id: u64,
+    pub path: String,
 }
 
 #[derive(Debug, Serialize)]

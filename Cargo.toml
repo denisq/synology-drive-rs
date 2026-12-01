@@ -12,6 +12,7 @@ categories = ["command-line-utilities", "network-programming"]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 getrandom = "0.4.3"
+md4 = "0.10"
 rpassword = "7.5.5"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
