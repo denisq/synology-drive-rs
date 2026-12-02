@@ -150,7 +150,17 @@ which owns the UI and the extension. macOS attributes the extension's connection
 `com.synology.CloudStationUI` (log: `LocalNetwork: found bundle id com.synology.CloudStationUI by
 UUID …`). Neither bundle has an `NSLocalNetworkUsageDescription`, so the real app may never have
 been asked and was denied silently. In System Settings → Privacy & Security → Local Network both
-entries must be on. Do not remove
+entries must be on.
+
+Fix attempt 2 (both entries on, client restarted at 10:15): the **UI is no longer blocked** (no
+more NECP drops for `cloud-drive-ui`), but the **extension still is** (20 drops/minute after the
+restart). macOS resolves the extension's executable UUID (arm64 `5A0EFE60…`) to
+`com.synology.CloudStationUI`, whose entry is now allowed, so the remaining deny must come from the
+per-executable cache (`/Library/Preferences/com.apple.networkextension.uuidcache.plist`, opaque).
+Next step: restart the Mac so that cache is rebuilt. If it still fails, report it to Synology
+(the extension declares no `NSLocalNetworkUsageDescription`), and as a workaround use classic sync
+for the task (the daemon is not blocked), after copying any files created locally since
+25 November somewhere safe. Do not remove
 the sync task: the queued local changes live only in the File Provider domain. `sdrive status` now
 detects this situation (it counts the kernel's NECP drops for the extension in the last 15 minutes)
 and exits with code 2.
