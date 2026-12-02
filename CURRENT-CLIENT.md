@@ -140,8 +140,17 @@ What the logs show:
   are Synology packaging issues; the app-group one may be why the UI cannot read the extension's
   counts (`GetSyncInfo`).
 
-Fix: System Settings → Privacy & Security → Local Network → **Synology Drive Client** on (if it
-is already on, turn it off and on again), then quit and restart Synology Drive Client. Do not remove
+Fix attempt 1 (toggle "Synology Drive Client" + restart) did **not** help: after the restart the
+new extension process and the new UI process (`cloud-drive-ui`) were still dropped by NECP; the
+daemon, a child of the UI, was not. The reason: two different bundles are both called
+"Synology Drive Client": the launcher `/Applications/Synology Drive Client.app`
+(`com.synology.CloudStation`) and the real app the launcher copies to
+`~/Library/Application Support/SynologyDrive/SynologyDrive.app` (`com.synology.CloudStationUI`),
+which owns the UI and the extension. macOS attributes the extension's connections to
+`com.synology.CloudStationUI` (log: `LocalNetwork: found bundle id com.synology.CloudStationUI by
+UUID …`). Neither bundle has an `NSLocalNetworkUsageDescription`, so the real app may never have
+been asked and was denied silently. In System Settings → Privacy & Security → Local Network both
+entries must be on. Do not remove
 the sync task: the queued local changes live only in the File Provider domain. `sdrive status` now
 detects this situation (it counts the kernel's NECP drops for the extension in the last 15 minutes)
 and exits with code 2.

@@ -810,8 +810,10 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
             b.last.as_deref().unwrap_or("?")
         );
         println!("  permission: local changes in Finder cannot be uploaded and the tray count stays frozen.");
-        println!("  Fix: System Settings > Privacy & Security > Local Network > Synology Drive Client: on");
-        println!("  (if already on, turn it off and on), then quit and restart Synology Drive Client.");
+        println!("  Fix: System Settings > Privacy & Security > Local Network. There can be TWO entries named");
+        println!("  \"Synology Drive Client\": the launcher in /Applications and the real app copied to");
+        println!("  ~/Library/Application Support/SynologyDrive (com.synology.CloudStationUI, the one blocked).");
+        println!("  Turn both on, then quit and restart Synology Drive Client.");
     }
     if logs.file_provider_channel_errors > 0 {
         println!(
