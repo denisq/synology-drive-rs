@@ -63,6 +63,8 @@ pub struct Client {
     pub restore_id: String,
     /// True when the session was created by this CLI (`sdrive login`), false when borrowed.
     pub own_session: bool,
+    /// Last `profile_digest` from `long_poll`; without it the server answers at once.
+    profile_digest: Option<String>,
     pub server: Option<PObject>,
 }
 
@@ -77,6 +79,7 @@ impl Client {
             session: String::new(),
             restore_id: String::new(),
             own_session: false,
+            profile_digest: None,
             server: None,
         })
     }
@@ -251,7 +254,20 @@ impl Client {
         r.remove("node").context("reply had no node")
     }
 
-    /// Head of the change journal for the view containing `path` (e.g. `/mydrive/`).
+    /// The real head of the change journal of the view containing `path`: asking `pull_event`
+    /// for events after an id beyond the end makes it answer `next_sync_id = head` (verified live).
+    pub fn journal_head(&mut self, path: &str) -> Result<u64> {
+        let r = self.call(
+            "pull_event",
+            pmap! { "path" => path, "sync_id" => 1u64 << 62, "recursive" => true },
+        )?;
+        r.get("next_sync_id")
+            .and_then(PObject::as_u64)
+            .context("pull_event reply had no next_sync_id")
+    }
+
+    /// `get_max_sync_id`: the newest `sync_id` among nodes that **still exist** below `path`.
+    /// Not the journal head: deletions do not raise it (use `journal_head`).
     pub fn max_sync_id(&mut self, path: &str) -> Result<u64> {
         let r = self.call("get_max_sync_id", pmap! { "path" => path })?;
         r.get("max_sync_id")
@@ -283,24 +299,49 @@ impl Client {
         })
     }
 
-    /// Block until the journal under `path` moves past `sync_id`, or `timeout` seconds pass.
-    /// Only on this CLI's own session (never competes with the official client's long poll).
-    /// Returns true when the server reported a change.
-    pub fn long_poll(&mut self, path: &str, sync_id: u64, timeout: u64) -> Result<bool> {
+    /// The view id behind a Drive path: team folders from `list_team_folder`; My Drive is the
+    /// user's home view, id 1 (as stored by the official client in `server_view_table`).
+    pub fn view_id_of(&mut self, drive_path: &str) -> Result<u64> {
+        let Some(rest) = drive_path.strip_prefix("/team-folders/") else {
+            return Ok(1);
+        };
+        let name = rest.split('/').next().unwrap_or("");
+        self.team_folders_all()?
+            .into_iter()
+            .find(|v| v.name == name)
+            .map(|v| v.view_id)
+            .with_context(|| format!("no team folder named {name:?}"))
+    }
+
+    /// Long poll (`long_poll`, verified live): blocks until the view's journal head reaches
+    /// `next_sync_id` (= journal head + 1) or `timeout` seconds pass (the server accepts
+    /// 30..~300). The first call returns at once with the user's `profile_digest`; it is kept and
+    /// sent from then on, after which calls block. Returns true when the server says the view changed. The wake-up is per view;
+    /// the caller then pulls the events for its subtree. Only on this CLI's own session, so it
+    /// never competes with the official client's poller.
+    pub fn long_poll(&mut self, view_id: u64, next_sync_id: u64, timeout: u64) -> Result<bool> {
         if !self.own_session {
             bail!("long_poll needs this CLI's own session (`sdrive login`)");
         }
-        let req = self.envelope(
-            "long_poll",
-            pmap! {
-                "timeout" => timeout,
-                "subscribe" => vec![pmap! { "path" => path, "sync_id" => sync_id, "recursive" => true }],
-            },
-        );
-        self.ch.set_read_timeout(Duration::from_secs(timeout + 30))?;
+        let mut fields = pmap! {
+                "timeout" => timeout.clamp(30, 300),
+                "subscribe" => vec![pmap! {
+                    "view_id" => view_id, "path" => "/", "recursive" => true,
+                    "sync_id" => next_sync_id, "lock_id" => 0u64, "option_change_lock_id" => 0u64,
+                }],
+        };
+        if let Some(d) = &self.profile_digest {
+            fields.insert("profile_digest", d.as_str());
+        }
+        let req = self.envelope("long_poll", fields);
+        self.ch
+            .set_read_timeout(Duration::from_secs(timeout.clamp(30, 300) + 30))?;
         let r = self.ch.request(scmd::REQUEST, &req);
         self.ch.set_read_timeout(self.opts.timeout)?;
         let r = r.context("long_poll failed")?;
+        if let Some(d) = r.get("profile_digest").and_then(PObject::as_str) {
+            self.profile_digest = Some(d.to_owned());
+        }
         Ok(r.get("changes")
             .and_then(PObject::as_array)
             .is_some_and(|c| !c.is_empty()))

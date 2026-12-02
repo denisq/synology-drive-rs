@@ -169,12 +169,15 @@ Allow-listed in `sdrive` (read-only) and confirmed live unless marked otherwise:
 | `list_team_folder` | `offset`, `limit` (**must be > 0**), `sort_by`, `sort_direction` | `view_list[]`: `view_id`, `name`, `file_id`, `capabilities{…}`, `enable_versioning`, `keep_versions`, `disable_download`. My Drive is **not** in this list |
 | `list` | `path`, `list_dir_only`, `merge_local`, `search_criteria{offset, limit, sort_by, sort_direction}` | `node_list[]`, `total_count` |
 | `query_node` | `path` | `node{…}` (same fields as a list entry, plus `node_locking`) |
-| `get_max_sync_id` | `path` or `view_id` | `max_sync_id`: for a view root the journal head; **for a sub-folder, the newest sync id inside that subtree** (e.g. 2960654 for a folder last changed long ago, while the view head was 2971426) |
+| `get_max_sync_id` | `path` or `view_id` | `max_sync_id`: the newest `sync_id` among nodes that **still exist** below the path. **Not the journal head**: deletions don't raise it (seen live: 2971433 while two `remove` events at 2971434–35 existed), and for a sub-folder it is that subtree's newest node |
+| `pull_event` as head query | `path`, `sync_id: 2^62` | `next_sync_id` = the real journal head of the view (also for a sub-folder path), no events |
+| `long_poll` | see §7 | `changes[]`, `profile_changed`, `profile_digest`, `notification` (verified on an own session) |
 | `pull_event` | `path`, `sync_id`, `recursive` | `event_list[]`, `next_sync_id` (section 7) |
 | `get_file_info` | `path: "id:<file_id>"` | `node{…}`; with a plain path: `0x7000 "This API must have node id"` |
 | `download` | `path: "id:<file_id>"`, `sync_id: 0`, `file: {offset: 0}` | metadata + content inline (section 6, Download) |
 | `resume_get_token` | same fields as `download` | `resume_token` (32 hex). Tokens are single-use; see Download |
-| `list_sync_to_device`, `list_v2`, `list_version`, `get_quota`, `list_node_locking` | see prior art | allow-listed but **not yet exercised** (`long_poll` deliberately not allow-listed, see §7) |
+| `list_node_locking` | `view_id` | `items[]`, `total` |
+| `list_sync_to_device`, `list_v2`, `list_version`, `get_quota` | see prior art | allow-listed but **not yet exercised** |
 
 A **node** (list entry) has **[live]**: `name`, `path`, `file_type` (`file`/`dir`), `file_size`,
 `file_hash` (32 hex: the **MD4** of the content, see below), `mtime` and `access_time` (Unix seconds), `sync_id`,
@@ -266,12 +269,31 @@ An event **[live]**:
             "share_priv": {…} } }
 ```
 
-**`long_poll`** (daemon worker 11) **[prior, bin strings]**: `{"timeout": 300, "profile_digest": …,
-"subscribe": [{"sync_id", "path", "view_id", "node_id", "lock_id", "option_change_lock_id",
-"recursive"}]}` blocks until a subscribed view changes, then returns `changes[{view_id}]`,
-`profile_changed`, `profile_digest`; the daemon then runs `pull_event`. Not exercised yet: with the
-official client's token it might compete with the official long poll, so it should only be tried
-with `sdrive`'s own login.
+**Journal head.** Loop `pull_event` until `next_sync_id` stops moving, or ask for events after a
+huge id: the reply's `next_sync_id` is then the head **[live]**. Do not use `get_max_sync_id`
+(see section 6).
+
+**`long_poll`** **[live, own session]**, command byte `0x01`:
+
+```json
+→ { "_action": "long_poll", "timeout": 120, "profile_digest": "<from the previous reply>",
+    "subscribe": [ { "view_id": 1, "path": "/", "recursive": 1, "sync_id": <head + 1>,
+                     "lock_id": 0, "option_change_lock_id": 0 } ] }
+← { "changes": [1], "notification": null, "profile_changed": 0, "profile_digest": "…" }
+```
+
+- `view_id` is required (`"Invalid subscription view id."`). My Drive is view 1; team folders have
+  their ids in `list_team_folder`. The `path` does not narrow the wake-up: it is per view.
+- `sync_id` is the next id you expect: the call returns at once when the view's journal head is
+  `≥ sync_id`, and blocks otherwise.
+- `timeout`: 30 to at least 301 seconds are accepted, 10/20/600 give `"Invalid timeout value."`.
+- Without `profile_digest` the server answers at once with `profile_changed: 1` and the current
+  digest. Send that digest from then on.
+- `changes` lists the view ids that changed; then fetch the events with `pull_event`.
+- Measured: with the digest and `sync_id = head + 1`, a 120 s poll blocked for the full 120 s when
+  nothing changed. A watch session made 11 requests in 140 s.
+- `sdrive` only long-polls with its own session (`sdrive login`), so it never competes with the
+  official client's poller; with the official session it polls `pull_event` every `--interval`.
 
 ## 8. Errors
 
@@ -280,6 +302,7 @@ Replies carry `error: {code, reason, action}` **[live]**. Codes seen live:
 | code | reason (server text) | meaning |
 |---|---|---|
 | `0x7000` (28672) | `This API must have node id`, `Unsupport path format.`, `Path format is wrong.` | malformed request |
+| `0x5001` (20481) | `client version too low` | `auth` sent without `_agent.version` |
 | `0x8001` (32769) | `access but no entry` | no such file or folder |
 | `0x8004` (32772) | `Repeated download request, are you download hash-mismatch?` | same file downloaded again too soon, or the offered hash equals the server's |
 | `0xb001` (45057) | `invalid resume_token` | resume token unknown or already used |
@@ -308,11 +331,11 @@ reply; it was removed from the allow-list.
 
 ## 10. Open questions
 
-1. `auth` reply fields and the effect of `dry_run` (needs a password login; `sdrive login` is ready
-   but was not run without the user).
+1. `auth` works when the request carries the usual `@proto` header and `_agent` (without them the
+   server answers `0x5001 "client version too low"`). The effect of `dry_run` is still unknown.
 2. Whether a session can be restricted to read-only, and whether the server ties a token to the
    `device_uuid` or `restore_id` (it did not reject a different `device_uuid`).
-3. `long_poll` reply and timing on a session of our own (implemented, waiting for a password login to test).
+3. `long_poll`: verified (section 7). Still open: the meaning of `lock_id` / `option_change_lock_id` and of `notification`.
 4. Byte-level download resume (`resume_get_token` + `resume_download` field layout) and the delta download format.
 5. Upload delta format (`rsapi` signatures) and the exact deduplication rules.
 6. The meaning of `committer_session_id` (it looks like a Drive client session id; could be used

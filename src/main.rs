@@ -506,7 +506,7 @@ fn info(cli: &Cli) -> Result<i32> {
     let user = s.client.call("query_user_info", PObject::Map(Default::default()))?;
     let views = s.client.team_folders_all()?;
     let home = s.client.stat("/mydrive/").ok();
-    let head = s.client.max_sync_id("/mydrive/")?;
+    let head = s.client.journal_head("/mydrive/")?;
     if cli.json {
         return print_json(&json!({
             "auth": s.source, "server": server,
@@ -591,7 +591,7 @@ fn ls(cli: &Cli, path: &str, long: bool, bytes: bool) -> Result<i32> {
 
 fn resolve_since(since: &str, c: &mut Client) -> Result<u64> {
     match since {
-        "head" => c.max_sync_id("/mydrive/"),
+        "head" => c.journal_head("/mydrive/"),
         "official" => {
             let snap = official::Snapshot::take()?;
             let ss = snap.sessions()?;
@@ -628,7 +628,7 @@ fn changes(cli: &Cli, since: &str, path: &str, max: usize, follow: bool, interva
     let mut cursor = resolve_since(since, &mut s.client)?;
     let path = drive_path(path);
     loop {
-        let head = s.client.max_sync_id(&path)?;
+        let head = s.client.journal_head(&path)?;
         let mut batch = s.client.changes_since(&path, cursor, head, max)?;
         absolutize(&mut batch.events, &view_root(&path));
         if cli.json {
@@ -678,7 +678,7 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
         } else {
             format!("/team-folders/{}{}", sess.share_name, sess.remote_path)
         };
-        let head = s.client.max_sync_id(&base)?;
+        let head = s.client.journal_head(&base)?;
         let daemon = sess.local.daemon_sync_id.unwrap_or(0);
         let mut pending = s.client.changes_since(&base, daemon, head, 100_000)?;
         absolutize(&mut pending.events, &view_root(&base));
@@ -902,7 +902,7 @@ fn pull(cli: &Cli, o: &PullOpts) -> Result<i32> {
         return watch(cli, &mut m, &remote, o);
     }
     // Journal head first: anything that changes while we list is replayed by --watch / next pull.
-    let head = s.client.max_sync_id(&remote)?;
+    let head = s.client.journal_head(&remote)?;
     let mut skipped = Vec::new();
     let remote_tree = mirror::walk(&mut s.client, &remote, o.max_files.saturating_mul(10), &mut skipped)?;
     for sk in &skipped {
@@ -990,6 +990,7 @@ fn report(cli: &Cli, remote: &str, dest: &std::path::Path, cursor: u64, out: &Ou
 fn watch(cli: &Cli, m: &mut Mirror<'_>, remote: &str, o: &PullOpts) -> Result<i32> {
     let base = mirror::view_relative(remote);
     let long_poll = m.client.own_session;
+    let view_id = if long_poll { m.client.view_id_of(remote)? } else { 0 };
     if !o.once && !cli.json {
         eprintln!(
             "watching {remote} ({}); Ctrl-C to stop",
@@ -1003,10 +1004,14 @@ fn watch(cli: &Cli, m: &mut Mirror<'_>, remote: &str, o: &PullOpts) -> Result<i3
             }
         );
     }
+    // Long poll wakes up for any change in the view; if it keeps waking up without new journal
+    // entries for us, fall back to plain polling for a while instead of spinning.
+    let mut idle_wakeups = 0u32;
     loop {
         let cursor = m.db.cursor()?.unwrap_or(0);
-        let head = m.client.max_sync_id(remote)?;
+        let head = m.client.journal_head(remote)?;
         if head > cursor {
+            idle_wakeups = 0;
             let batch = m.client.changes_since(remote, cursor, head, 100_000)?;
             let mut out = Outcome::default();
             let bytes: u64 = batch.events.iter().filter(|e| e.kind == "modify").map(|e| e.size).sum();
@@ -1030,15 +1035,21 @@ fn watch(cli: &Cli, m: &mut Mirror<'_>, remote: &str, o: &PullOpts) -> Result<i3
             report(cli, remote, &m.dest, cursor, &Outcome::default())?;
             return Ok(EXIT_OK);
         }
-        if long_poll {
-            match m.client.long_poll(remote, cursor, 60) {
-                Ok(_) => {}
+        if long_poll && idle_wakeups < 3 {
+            match m.client.long_poll(view_id, head + 1, 120) {
+                Ok(true) => idle_wakeups += 1,
+                Ok(false) => idle_wakeups = 0,
                 Err(e) => {
                     eprintln!("warning: long poll failed ({e:#}); polling instead");
+                    m.client.reconnect()?;
                     std::thread::sleep(Duration::from_secs(o.interval.max(5)));
                 }
             }
         } else {
+            if idle_wakeups >= 3 {
+                eprintln!("warning: long poll keeps waking up without new changes; polling for a while");
+                idle_wakeups = 0;
+            }
             std::thread::sleep(Duration::from_secs(o.interval.max(5)));
         }
     }
