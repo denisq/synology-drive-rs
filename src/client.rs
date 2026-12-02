@@ -101,8 +101,9 @@ impl Client {
 
     /// Password login (`auth`, command byte 0x12). Returns the new session token.
     pub fn login(&mut self, user: &str, password: &str, otp: Option<&str>) -> Result<String> {
-        let req = pmap! {
-            "_action" => "auth",
+        // Same envelope as every other request: the server reads the client version from
+        // `_agent.version`; without it the reply is 0x5001 "client version too low".
+        let fields = pmap! {
             "client" => "SynologyDriveClient",
             "client_type" => "drive",
             "client_version" => format!("{CLIENT_MAJOR}.{CLIENT_MINOR}.{CLIENT_MINI}-{CLIENT_BUILD}"),
@@ -112,6 +113,8 @@ impl Client {
             "password" => password,
             "otp" => otp.unwrap_or(""),
         };
+        self.session.clear();
+        let req = self.envelope("auth", fields);
         let resp = self.ch.request(scmd::AUTH, &req).context("login failed")?;
         let session = resp.str_or("session", "").to_owned();
         if session.is_empty() {
@@ -139,29 +142,7 @@ impl Client {
     }
 
     fn envelope(&self, action: &str, fields: PObject) -> PObject {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let mut req = pmap! {
-            "@proto" => pmap! {
-                "type" => "header",
-                "body-continue" => false,
-                "date" => now,
-                "version" => pmap! { "major" => 7u64, "minor" => 0u64 },
-            },
-            "_action" => action,
-            "_agent" => self.agent(),
-        };
-        if !self.session.is_empty() {
-            req.insert("session", self.session.as_str());
-        }
-        if let PObject::Map(extra) = fields {
-            for (k, v) in extra {
-                req.insert(&k, v);
-            }
-        }
-        req
+        build_envelope(action, self.agent(), &self.session, fields)
     }
 
     fn cmd_for(action: &str) -> u8 {
@@ -370,6 +351,33 @@ impl Client {
             truncated,
         })
     }
+}
+
+/// Every request: `@proto` header, `_action`, `_agent`, `session` (when logged in), then fields.
+pub fn build_envelope(action: &str, agent: PObject, session: &str, fields: PObject) -> PObject {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut req = pmap! {
+        "@proto" => pmap! {
+            "type" => "header",
+            "body-continue" => false,
+            "date" => now,
+            "version" => pmap! { "major" => 7u64, "minor" => 0u64 },
+        },
+        "_action" => action,
+        "_agent" => agent,
+    };
+    if !session.is_empty() {
+        req.insert("session", session);
+    }
+    if let PObject::Map(extra) = fields {
+        for (k, v) in extra {
+            req.insert(&k, v);
+        }
+    }
+    req
 }
 
 #[derive(Debug, Serialize)]
@@ -598,6 +606,23 @@ mod tests {
         let n = Node::from(&pmap! { "name" => "b", "type" => "file", "size" => 7u64, "removed" => true });
         assert_eq!(n.size, 7);
         assert!(n.removed);
+    }
+
+    #[test]
+    fn auth_request_carries_agent_and_header() {
+        let req = build_envelope(
+            "auth",
+            pmap! { "version" => pmap!{ "build" => CLIENT_BUILD } },
+            "",
+            pmap! { "username" => "u" },
+        );
+        assert_eq!(
+            req.path("_agent.version.build").and_then(PObject::as_u64),
+            Some(CLIENT_BUILD)
+        );
+        assert_eq!(req.path("@proto.version.major").and_then(PObject::as_u64), Some(7));
+        assert_eq!(req.str_or("_action", ""), "auth");
+        assert!(req.get("session").is_none(), "no session field before login");
     }
 
     #[test]
