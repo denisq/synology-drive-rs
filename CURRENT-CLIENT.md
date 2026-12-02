@@ -110,6 +110,42 @@ head, which is what `sdrive status` prints. Fixes worth trying, in order: restar
 extension (quit the client, `killall` the extension, start the client), then remove and re-add the
 domain. Recreating the whole sync task should not be necessary for this symptom.
 
+## 4b. 2 December: local changes not uploaded, "processing 39 files"
+
+Symptom: a text file copied into `SynologyDrive-Home/Books` in Finder never reached the NAS; the
+tray showed "processing 39 files" and did not move. Server-side changes made on the NAS did reach
+the daemon at once.
+
+What the logs show:
+
+- The daemon is idle and current: its cursor equals the server's journal head, and it never saw
+  the new local file. In File Provider mode local changes go Finder → macOS → **the extension** →
+  NAS, so the daemon would not see them anyway.
+- The extension tries to open a channel to `<nas-lan-ip>:6690` and fails every time:
+  `Failed to open channel with ip: '<nas-lan-ip>', port: '6690', rc: -2` → `Failed to send
+  query_node / query_user_info: Invalid PStream connection` → `Failed to move item …` /
+  `Creating internal error for "modifyItem" / "deleteItemWithID"`. That is every Finder-side
+  change (create, move, delete) failing and staying queued.
+- The kernel says why, for each attempt:
+  `tcp drop outgoing … :6690 … process: SynologyDriveFil … reason: NECP` (error 65, "No route to
+  host"). NECP drops are macOS network policy: the **Local Network privacy permission** is denied
+  for the extension. The daemon, `sdrive` and other apps reach the same address fine.
+- About 6 100 drops between 1 December 18:38 (the start of the retained kernel log) and the next
+  morning, i.e. one every 1–2 seconds. The extension's own log (`file-provider-lib.log`) has been
+  silent since 25 November, and the File Provider database cursor has been frozen at 2971404.
+- Unrelated but noticed: `trustd` ignores the app's `group.com.synology.CloudStationUI` app-group
+  entitlement "because of invalid application signature or incorrect provisioning profile", and a
+  strict `codesign` check of the extension fails on two framework symlinks that point outside the
+  extension bundle. The bundle still passes normal verification and Gatekeeper (notarized). These
+  are Synology packaging issues; the app-group one may be why the UI cannot read the extension's
+  counts (`GetSyncInfo`).
+
+Fix: System Settings → Privacy & Security → Local Network → **Synology Drive Client** on (if it
+is already on, turn it off and on again), then quit and restart Synology Drive Client. Do not remove
+the sync task: the queued local changes live only in the File Provider domain. `sdrive status` now
+detects this situation (it counts the kernel's NECP drops for the extension in the last 15 minutes)
+and exits with code 2.
+
 ## 5. The 5 November "Unlinked connection" event
 
 ```

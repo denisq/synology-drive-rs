@@ -305,6 +305,50 @@ pub struct LocalCursor {
     pub file_provider_pending_contents: Option<u64>,
 }
 
+/// macOS only: count the kernel's NECP drops (Local Network privacy) of the official File
+/// Provider extension's connections in the last `minutes`, via `log show` (read-only).
+pub fn file_provider_network_blocks(minutes: u32) -> Option<NetworkBlocks> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let out = std::process::Command::new("/usr/bin/log")
+        .args([
+            "show",
+            "--last",
+            &format!("{minutes}m"),
+            "--style",
+            "compact",
+            "--predicate",
+            "process == \"kernel\" AND eventMessage CONTAINS \"SynologyDriveFil\" AND eventMessage CONTAINS \"reason: NECP\"",
+        ])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // The kernel message spans two lines: "<date> … tcp drop outgoing …" then "… reason: NECP".
+    let (mut count, mut last, mut current) = (0u64, None, None::<String>);
+    for line in text.lines() {
+        if line.as_bytes().get(4) == Some(&b'-') && line.as_bytes().get(10) == Some(&b' ') {
+            current = line.get(..19).map(str::to_owned);
+        }
+        if line.contains("reason: NECP") {
+            count += 1;
+            last.clone_from(&current);
+        }
+    }
+    Some(NetworkBlocks {
+        minutes,
+        dropped_connections: count,
+        last,
+    })
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct NetworkBlocks {
+    pub minutes: u32,
+    pub dropped_connections: u64,
+    pub last: Option<String>,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct LogFacts {
     pub ui_fp_info_failures: u64,

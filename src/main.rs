@@ -668,6 +668,11 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
     let conn = snap.connection()?;
     let sessions = snap.sessions()?;
     let logs = snap.log_facts();
+    let fp_blocks = if sessions.iter().any(|s| s.file_provider) {
+        official::file_provider_network_blocks(15)
+    } else {
+        None
+    };
     let mut s = connect(cli)?;
 
     let mut reports = Vec::new();
@@ -693,6 +698,9 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
     }
 
     let tray_stale = logs.ui_fp_info_failures > 0;
+    if fp_blocks.as_ref().is_some_and(|b| b.dropped_connections > 0) {
+        all_in_sync = false;
+    }
     if cli.json {
         let tasks: Vec<_> = reports
             .iter()
@@ -717,6 +725,7 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
             "auth": s.source,
             "tasks": tasks,
             "tray_counter_stale": tray_stale,
+            "file_provider_network_blocked": fp_blocks,
             "logs": logs,
             "in_sync": all_in_sync,
         }))?;
@@ -767,11 +776,14 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
         println!(
             "  => {}",
             if *in_sync {
-                "up to date with the server"
+                "daemon up to date with the server"
             } else {
                 "NOT up to date"
             }
         );
+        if sess.file_provider && fp_blocks.as_ref().is_some_and(|b| b.dropped_connections > 0) {
+            println!("  => Finder side (File Provider) NOT syncing: its network access is blocked (see below)");
+        }
     }
     println!();
     if tray_stale {
@@ -785,6 +797,21 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
             logs.ui_fp_info_last_failure.as_deref().unwrap_or("?")
         );
         println!("  \"processing N files\" message can be stale. Trust the cursors above instead.");
+    }
+    if let Some(b) = &fp_blocks
+        && b.dropped_connections > 0
+    {
+        println!(
+            "\nPROBLEM: macOS blocked {} connection(s) of the File Provider extension to the NAS in the last {} min",
+            b.dropped_connections, b.minutes
+        );
+        println!(
+            "  (kernel: \"tcp drop … reason: NECP\", last {}). That is the Local Network privacy",
+            b.last.as_deref().unwrap_or("?")
+        );
+        println!("  permission: local changes in Finder cannot be uploaded and the tray count stays frozen.");
+        println!("  Fix: System Settings > Privacy & Security > Local Network > Synology Drive Client: on");
+        println!("  (if already on, turn it off and on), then quit and restart Synology Drive Client.");
     }
     if logs.file_provider_channel_errors > 0 {
         println!(
@@ -1040,9 +1067,17 @@ fn watch(cli: &Cli, m: &mut Mirror<'_>, remote: &str, o: &PullOpts) -> Result<i3
                 Ok(true) => idle_wakeups += 1,
                 Ok(false) => idle_wakeups = 0,
                 Err(e) => {
-                    eprintln!("warning: long poll failed ({e:#}); polling instead");
+                    // A read timeout just means the server held the poll a bit longer than asked.
+                    let timed_out = e.chain().any(|c| {
+                        c.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                            matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
+                        })
+                    });
                     m.client.reconnect()?;
-                    std::thread::sleep(Duration::from_secs(o.interval.max(5)));
+                    if !timed_out {
+                        eprintln!("warning: long poll failed ({e:#}); polling instead");
+                        std::thread::sleep(Duration::from_secs(o.interval.max(5)));
+                    }
                 }
             }
         } else {

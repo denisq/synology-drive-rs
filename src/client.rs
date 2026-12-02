@@ -335,7 +335,7 @@ impl Client {
         }
         let req = self.envelope("long_poll", fields);
         self.ch
-            .set_read_timeout(Duration::from_secs(timeout.clamp(30, 300) + 30))?;
+            .set_read_timeout(Duration::from_secs(timeout.clamp(30, 300) + 90))?;
         let r = self.ch.request(scmd::REQUEST, &req);
         self.ch.set_read_timeout(self.opts.timeout)?;
         let r = r.context("long_poll failed")?;
