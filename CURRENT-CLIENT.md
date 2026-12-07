@@ -165,6 +165,32 @@ the sync task: the queued local changes live only in the File Provider domain. `
 detects this situation (it counts the kernel's NECP drops for the extension in the last 15 minutes)
 and exits with code 2.
 
+## 4c. 2–7 December: fixed, then broken again
+
+- 2 Dec ~10:40: the user added `~/Library/Application Support/SynologyDrive/SynologyDrive.app`
+  with "+" under Local Network. The extension then worked: the queued local move
+  (`low-battery-blueprint.backup.yaml` into `Books`, sync id 2971478) reached the server, and the
+  File Provider cursor advanced from 2971404 to 2971479.
+- Between 4 Dec 07:53 (change 2971479, the last one Finder received) and 4 Dec 15:50 (oldest
+  retained log), the extension lost the NAS again. The extension process running on 7 Dec was
+  started on 4 Dec 16:04; the Mac changed networks at 16:06. The UI and the daemon, both started on
+  2 Dec, were not affected.
+- 7 Dec: the extension logs `Failed to open channel with ip: <LAN ip>, port: 6690, rc: -2` every
+  3 s (~1 200 an hour). The kernel no longer logs NECP drops: the connect is refused before any
+  packet. For each attempt macOS's `nehelper` logs, about 5 ms **after** the extension has already
+  failed: `UUID cache hit for com.synology.CloudStationUI` → `Local network allowed by preference
+  for SynologyDrive (com.synology.CloudStationUI)`. Both of the extension's executable UUIDs are in
+  `com.apple.networkextension.uuidcache.plist`. So the permission is granted, but the extension's
+  synchronous BSD-socket connect seems to be refused while macOS is still evaluating it, and the
+  extension does not wait or retry the same socket. This looks like a macOS 27 Local Network
+  behaviour for app extensions combined with Synology's legacy-socket networking; it is outside
+  what a user setting can fix for good.
+- Effect: 41 server changes (Downloads, Photos, deletions) never reached Finder; the daemon is
+  current; the tray says "up to date" because the UI reads its counts from the daemon side.
+
+`sdrive status` now counts both symptoms (kernel NECP drops and the extension's own
+"Failed to open channel" errors) and exits 2.
+
 ## 5. The 5 November "Unlinked connection" event
 
 ```

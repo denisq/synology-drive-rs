@@ -335,18 +335,53 @@ pub fn file_provider_network_blocks(minutes: u32) -> Option<NetworkBlocks> {
             last.clone_from(&current);
         }
     }
+    // Second symptom (seen from 4 Dec 2026): the extension gives up before any packet is sent,
+    // so the kernel logs nothing; the extension itself logs "Failed to open channel".
+    let (mut channel_failures, mut channel_last) = (0u64, None);
+    if let Ok(out) = std::process::Command::new("/usr/bin/log")
+        .args([
+            "show",
+            "--last",
+            &format!("{minutes}m"),
+            "--style",
+            "compact",
+            "--predicate",
+            "process == \"SynologyDriveFileProvider\" AND eventMessage CONTAINS \"Failed to open channel\"",
+        ])
+        .output()
+    {
+        for line in String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.contains("Failed to open channel"))
+        {
+            channel_failures += 1;
+            channel_last = line.get(..19).map(str::to_owned);
+        }
+    }
     Some(NetworkBlocks {
         minutes,
         dropped_connections: count,
         last,
+        channel_failures,
+        channel_last,
     })
 }
 
 #[derive(Debug, Default, Serialize)]
 pub struct NetworkBlocks {
     pub minutes: u32,
+    /// Kernel NECP drops (Local Network permission denied at packet level).
     pub dropped_connections: u64,
     pub last: Option<String>,
+    /// The extension's own "Failed to open channel" errors (it cannot reach the NAS at all).
+    pub channel_failures: u64,
+    pub channel_last: Option<String>,
+}
+
+impl NetworkBlocks {
+    pub fn any(&self) -> bool {
+        self.dropped_connections > 0 || self.channel_failures > 0
+    }
 }
 
 #[derive(Debug, Default, Serialize)]

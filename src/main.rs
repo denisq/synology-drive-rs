@@ -698,7 +698,7 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
     }
 
     let tray_stale = logs.ui_fp_info_failures > 0;
-    if fp_blocks.as_ref().is_some_and(|b| b.dropped_connections > 0) {
+    if fp_blocks.as_ref().is_some_and(official::NetworkBlocks::any) {
         all_in_sync = false;
     }
     if cli.json {
@@ -781,8 +781,8 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
                 "NOT up to date"
             }
         );
-        if sess.file_provider && fp_blocks.as_ref().is_some_and(|b| b.dropped_connections > 0) {
-            println!("  => Finder side (File Provider) NOT syncing: its network access is blocked (see below)");
+        if sess.file_provider && fp_blocks.as_ref().is_some_and(official::NetworkBlocks::any) {
+            println!("  => Finder side (File Provider) NOT syncing: the extension cannot reach the NAS (see below)");
         }
     }
     println!();
@@ -799,21 +799,32 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
         println!("  \"processing N files\" message can be stale. Trust the cursors above instead.");
     }
     if let Some(b) = &fp_blocks
-        && b.dropped_connections > 0
+        && b.any()
     {
         println!(
-            "\nPROBLEM: macOS blocked {} connection(s) of the File Provider extension to the NAS in the last {} min",
-            b.dropped_connections, b.minutes
+            "\nPROBLEM: the File Provider extension cannot reach the NAS (last {} min):",
+            b.minutes
         );
-        println!(
-            "  (kernel: \"tcp drop … reason: NECP\", last {}). That is the Local Network privacy",
-            b.last.as_deref().unwrap_or("?")
-        );
-        println!("  permission: local changes in Finder cannot be uploaded and the tray count stays frozen.");
-        println!("  Fix: System Settings > Privacy & Security > Local Network. There can be TWO entries named");
-        println!("  \"Synology Drive Client\": the launcher in /Applications and the real app copied to");
-        println!("  ~/Library/Application Support/SynologyDrive (com.synology.CloudStationUI, the one blocked).");
-        println!("  Turn both on, then quit and restart Synology Drive Client.");
+        if b.channel_failures > 0 {
+            println!(
+                "  {} \"Failed to open channel\" errors from the extension, last {}.",
+                b.channel_failures,
+                b.channel_last.as_deref().unwrap_or("?")
+            );
+        }
+        if b.dropped_connections > 0 {
+            println!(
+                "  {} connection(s) dropped by macOS (kernel \"reason: NECP\" = Local Network permission), last {}.",
+                b.dropped_connections,
+                b.last.as_deref().unwrap_or("?")
+            );
+        }
+        println!("  Server changes no longer reach Finder and Finder changes are not uploaded. The daemon and");
+        println!("  this tool are not affected. Things to try, in order:");
+        println!("  1. System Settings > Privacy & Security > Local Network: both \"Synology Drive Client\"");
+        println!("     entries on (the launcher in /Applications and the real app in");
+        println!("     ~/Library/Application Support/SynologyDrive, com.synology.CloudStationUI).");
+        println!("  2. Quit and restart Synology Drive Client. 3. Restart the Mac.");
     }
     if logs.file_provider_channel_errors > 0 {
         println!(
