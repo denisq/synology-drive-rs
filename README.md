@@ -1,7 +1,16 @@
 # synology-drive-rs
 
-An unofficial command-line client for **Synology Drive**, written in Rust. Synology ships no CLI or
-headless Drive client; this project is building one, starting with a strictly **read-only** phase.
+An unofficial, open-source client for **Synology Drive**, written in Rust: a scriptable CLI with
+two-way sync and a background service, plus everything learned so far about the official macOS
+client and its protocol. Synology ships no CLI or headless Drive client, and the official macOS
+client can report "up to date" or "processing N files" while nothing is syncing. This repository
+is meant to be forked: all the reverse-engineering notes are here so anyone can check them on
+their own NAS and help build a better client.
+
+**Does your official client look stuck?** Run `sdrive status` (read-only; no login needed, it
+reads a copy of the official client's database) to see what is really pending, and whether macOS
+is blocking the client's File Provider extension. See
+[CURRENT-CLIENT.md](CURRENT-CLIENT.md) for what that means and what to try.
 
 > [!WARNING]
 > **Unofficial and vibe coded.** This project is not affiliated with, endorsed by, or supported by
@@ -68,12 +77,51 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
 - Without `sdrive login`, the tool can reuse the official client's session (it copies its database
   and opens the copy read-only). Requests are limited to an allow-list of read actions.
 
-## Build
+## Install
+
+Needs [Rust](https://rustup.rs) (stable, edition 2024).
 
 ```sh
-cargo build --release      # binary: target/release/sdrive
+git clone https://github.com/denisq/synology-drive-rs && cd synology-drive-rs
+cargo install --path .     # installs `sdrive` into ~/.cargo/bin
 cargo test
 ```
+
+Try it safely, from least to most invasive:
+
+```sh
+sdrive status                                   # official client vs. server (read-only)
+sdrive login                                    # your own session (token in the Keychain)
+sdrive info && sdrive ls -l /mydrive            # read-only browsing
+sdrive pull /mydrive/SomeSmallFolder ~/SynologyDriveTest/test --dry-run
+sdrive sync ~/SynologyDriveTest/sync /mydrive/sdrive-test --dry-run   # writes only in /mydrive/sdrive-test
+```
+
+## Knowledge base
+
+| document | what you find there |
+|---|---|
+| [PROTOCOL.md](PROTOCOL.md) | The Drive sync protocol on TCP 6690: TLS setup and certificate pinning, framing, the `PObject` binary encoding, every action used (list, journal, long poll, download, upload, rename, remove), error codes, server-side conflict semantics. Each fact is tagged *live*, *bin* or *prior*. |
+| [CURRENT-CLIENT.md](CURRENT-CLIENT.md) | How the official macOS client works: processes, local databases, File Provider vs classic mode, where the tray counters come from and why they freeze, the macOS Local Network / NECP block that stops the File Provider extension, a dated diagnosis timeline. |
+| [CLI.md](CLI.md) | The `sdrive` command set, exit codes, safety rules, and the roadmap. |
+
+## Contributing
+
+Every report from another NAS, DSM version or client version makes the notes more reliable.
+Useful contributions:
+
+- **Run `sdrive status`** on a Mac with the official client and open an issue with the output
+  (it redacts tokens; still check before posting). Especially welcome: other DSM / Drive Server
+  versions, classic (non-On-demand) sync, Intel Macs, Windows clients' logs.
+- **Confirm or correct PROTOCOL.md**: `sdrive --trace raw <action> '{json}'` prints any
+  allow-listed read request and its reply with secrets redacted.
+- **Open questions** (see the end of PROTOCOL.md): byte-level download resume, delta transfers,
+  deduplication (`refer`), `lock_id` semantics in long poll, team-folder and shared-with-me sync.
+- **Roadmap** (CLI.md): long-poll + FSEvents instead of polling, resumable uploads, Linux service
+  testing, a small GUI.
+
+Please never post session tokens, `sys.sqlite`, raw logs (they contain your session token in
+clear text), certificate signatures, or your NAS's public address.
 
 ## Documents
 

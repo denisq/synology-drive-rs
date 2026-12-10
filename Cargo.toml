@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Unofficial, read-only Synology Drive command-line client (reverse-engineered protocol)"
 license = "MIT"
+repository = "https://github.com/denisq/synology-drive-rs"
 readme = "README.md"
 keywords = ["synology", "nas", "drive", "sync", "cli"]
 categories = ["command-line-utilities", "network-programming"]
