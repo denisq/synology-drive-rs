@@ -186,7 +186,7 @@ A **node** (list entry) has **[live]**: `name`, `path`, `file_type` (`file`/`dir
 `syno_acl_hash`, `share_priv_*`, `privilege` (`read-write`, …), `capabilities{can_read, can_write,
 can_delete, can_rename, can_share, can_sync, can_lock, …}`.
 
-**Write actions** in the binaries (never sent by this project) **[bin strings]**: `upload`,
+**Write actions** in the binaries **[bin strings]** (sdrive sends only `upload`, `rename` and `remove`, and only under its write roots, see Writes): `upload`,
 `resume_upload`, `resume_get_token`, `upload_from_dsm`, `batch_remove`, `batch_move`,
 `batch_copy`, `batch_restore`, `restore`, `create`, `update_file_info`, `edit_locking_on_node`,
 `get_and_lock`, `lock_file`, `request_unlock`, `edit_label_on_node`, `edit_star_on_node`, sharing
@@ -231,13 +231,52 @@ Read actions not tried yet: `batch_download`, `list_trash`,
 - `is_delta: 1` replies (rsync-style deltas against a local base) only happen when the client
   offers a base. `sdrive` never offers one, so it always gets whole files.
 
-### Upload (phase 3, from prior art, not yet verified)
+### Writes [live, phase 3]
 
-`upload`/`resume_upload` with `path`, `sync_id`, `max_id`, `conflict_policy`, `mtime`, and
-`file{size, hash, data, refer, is_delta, base_size, real_size, signature}`. Content the server
-already has is skipped with `refer: 1` (deduplication by hash). Changed files can be sent as
-rsync-style deltas (`synodrive::rsapi`, `delta-file-reader.cpp`). A dry run with
-`bandwidth_check` / `reserve_size` comes first. Large files use resume tokens **[prior, bin symbols]**.
+All verified against the NAS inside `/mydrive/sdrive-test`, with sdrive's own session. The daemon
+builds the same requests in `UploadLocalHandler::PrepareUploadRequest`,
+`RenameRemoteHandler::SendRenameRequest` and `RemoveRemoteHandler::SendRemoveRequest`.
+
+**Requests with file content are two frames** (`ProtocolClient::SendRequestToChannel`): the
+usual 8-byte header and a header `PObject` with `@proto.body-continue = 1`, then a body
+`PObject` with `@proto: {type: "body", body-continue: 0}` whose `file.data` is a tag-`30` binary
+(u64 length + raw bytes, streamed). An array body is sent as one frame per element.
+
+```json
+→ header: { "_action": "upload", "path": "/mydrive/sdrive-test/a.txt", "is_dir": 0,
+            "file_type": "file", "sync_id": <base>, "max_id": <base>,
+            "conflict_policy": "compare_mtime", "mtime": { "mtime": 1796122800 },
+            "file": { "size": 33, "real_size": 33, "hash": "<md4 hex>", "refer": 0, "is_delta": 0 } }
+→ body:   { "@proto": { "type": "body", "body-continue": 0 }, "file": { "data": <tag 30 …> } }
+← the new node (sync_id, file_id, …)
+```
+
+- **Folder:** the same `upload` with `is_dir: 1, file_type: "dir"` and no body. Drive paths
+  (`/mydrive/…`) work for `upload`.
+- **The server keeps the client's `mtime`** and stores `hash` as given, so the MD4 must be right.
+  A 37 MB file went up in 4 s and verified byte for byte.
+- **Overwrite semantics (important for sync):** with `conflict_policy: "compare_mtime"`:
+  - base `sync_id` = current version → accepted, always;
+  - stale base and the uploaded mtime **newer** → **accepted, overwriting the newer server
+    version** (kept in Drive's version history);
+  - stale base and the uploaded mtime **older** → refused, `0x6003 "conflict version file"`.
+
+  `conflict_policy: "rename"` behaved the same in the one test. A client must therefore check
+  the server version itself just before uploading (`sdrive sync` does).
+- **`rename`** needs `view_id` and view-relative paths: `{ "view_id": 1, "src_path":
+  "/sdrive-test/a.txt", "dst_path": "/sdrive-test/sub/a.txt", "sync_id", "max_id" }`. With Drive
+  paths it fails with `0x7000 "View 0…?"`. Moves across folders work the same way.
+- **`remove`**: `{ "view_id": 1, "path": "/sdrive-test/a.txt", "sync_id", "max_id" }`. Items go
+  to the Drive recycle bin; a folder goes with its contents.
+- **`rename` and `remove` are version-checked:** the node's `sync_id` and (for folders) its
+  `max_id`, the newest change inside, must equal the server's, otherwise `0xa002 "Object has
+  been modified"`. A missing path gives `0xa001 "No such entry"`.
+- The journal keeps only the **latest event per file**: after four uploads of one file, only the
+  last `modify` remained; superseded events are dropped.
+
+Not used yet: `refer: 1` (deduplication: "the server already has this content"), delta
+uploads (`is_delta`, rsync signatures via `synodrive::rsapi`), `resume_upload` with tokens, and
+`bandwidth_check` / `reserve_size` dry runs **[bin symbols, prior]**.
 
 ## 7. Change journal (`sync_id`) and long polling
 
@@ -306,6 +345,9 @@ Replies carry `error: {code, reason, action}` **[live]**. Codes seen live:
 | `0x8001` (32769) | `access but no entry` | no such file or folder |
 | `0x8004` (32772) | `Repeated download request, are you download hash-mismatch?` | same file downloaded again too soon, or the offered hash equals the server's |
 | `0xb001` (45057) | `invalid resume_token` | resume token unknown or already used |
+| `0x6003` (24579) | `conflict version file` | upload with a stale base and an older mtime |
+| `0xa001` (40961) | `No such entry` | rename/remove of a missing path |
+| `0xa002` (40962) | `Object has been modified` | rename/remove with a stale `sync_id`/`max_id` |
 
 From the prior art (not re-checked): `0x1002` wrong password, `0x100D` 2FA required, `0x2002`
 access denied, `0x4001` invalid session, `0x4002` session expired, `0x4003` session wiped.

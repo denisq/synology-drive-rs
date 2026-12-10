@@ -688,6 +688,8 @@ pub struct Node {
     pub size: u64,
     pub mtime: u64,
     pub sync_id: u64,
+    /// Newest sync id inside this node (folders); equals `sync_id` for files.
+    pub max_id: u64,
     pub file_id: String,
     pub hash: String,
     pub removed: bool,
@@ -715,6 +717,10 @@ impl From<&PObject> for Node {
                 .and_then(PObject::as_u64)
                 .unwrap_or(0),
             sync_id: o.u64_or("sync_id", 0),
+            max_id: o
+                .get("max_id")
+                .and_then(PObject::as_u64)
+                .unwrap_or_else(|| o.u64_or("sync_id", 0)),
             file_id: id_string(o.get("file_id")),
             hash: o
                 .get("file_hash")

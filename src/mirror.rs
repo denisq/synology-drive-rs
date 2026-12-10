@@ -85,6 +85,8 @@ pub struct DestPolicy {
     /// Required parent of every destination unless `allow_any` (default `~/SynologyDriveTest`).
     pub test_root: PathBuf,
     pub allow_any: bool,
+    /// Accept a non-empty folder that sdrive did not create (two-way sync of existing files).
+    pub allow_nonempty: bool,
     /// Folders that must never be touched: the official client's sync folders and their links.
     pub forbidden: Vec<PathBuf>,
 }
@@ -164,7 +166,7 @@ pub fn check_destination(dest: &Path, remote_root: &str, policy: &DestPolicy) ->
     let foreign = fs::read_dir(&d)?
         .filter_map(Result::ok)
         .any(|e| e.file_name() != ".DS_Store");
-    if foreign {
+    if foreign && !policy.allow_nonempty {
         bail!(
             "{} is not empty and is not an sdrive mirror; refusing to write into it",
             d.display()
@@ -190,6 +192,10 @@ pub struct StateRow {
     /// Local size and mtime right after we wrote the file (to detect local edits).
     pub local_size: u64,
     pub local_mtime: u64,
+    /// Server `max_id` when last seen (folders: newest change inside; needed to delete them).
+    pub max_id: u64,
+    /// Local inode right after we wrote or saw the item (detects local renames).
+    pub local_inode: u64,
 }
 
 pub struct StateDb {
@@ -215,9 +221,29 @@ impl StateDb {
              CREATE TABLE IF NOT EXISTS files (
                  rel TEXT PRIMARY KEY, file_id TEXT NOT NULL, is_dir INTEGER NOT NULL,
                  size INTEGER NOT NULL, mtime INTEGER NOT NULL, hash TEXT NOT NULL,
-                 sync_id INTEGER NOT NULL, local_size INTEGER NOT NULL, local_mtime INTEGER NOT NULL);
+                 sync_id INTEGER NOT NULL, local_size INTEGER NOT NULL, local_mtime INTEGER NOT NULL,
+                 max_id INTEGER NOT NULL DEFAULT 0, local_inode INTEGER NOT NULL DEFAULT 0);
              CREATE INDEX IF NOT EXISTS files_file_id ON files(file_id);",
         )?;
+        // Mirrors created by version 1 lack the two phase-3 columns.
+        let cols: Vec<String> = db
+            .prepare("PRAGMA table_info(files)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<std::result::Result<_, _>>()?;
+        for (c, ddl) in [
+            (
+                "max_id",
+                "ALTER TABLE files ADD COLUMN max_id INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "local_inode",
+                "ALTER TABLE files ADD COLUMN local_inode INTEGER NOT NULL DEFAULT 0",
+            ),
+        ] {
+            if !cols.iter().any(|x| x == c) {
+                db.execute_batch(ddl)?;
+            }
+        }
         let s = Self { db };
         if s.meta("version")?.is_none() {
             s.set_meta("version", STATE_VERSION)?;
@@ -248,8 +274,9 @@ impl StateDb {
 
     pub fn upsert(&self, r: &StateRow) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO files(rel, file_id, is_dir, size, mtime, hash, sync_id, local_size, local_mtime)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT OR REPLACE INTO files(rel, file_id, is_dir, size, mtime, hash, sync_id, local_size, local_mtime,
+                                          max_id, local_inode)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 r.rel,
                 r.file_id,
@@ -259,7 +286,9 @@ impl StateDb {
                 r.hash,
                 r.sync_id as i64,
                 r.local_size as i64,
-                r.local_mtime as i64
+                r.local_mtime as i64,
+                r.max_id as i64,
+                r.local_inode as i64
             ],
         )?;
         Ok(())
@@ -294,12 +323,12 @@ impl StateDb {
     pub fn get(&self, rel: &str) -> Result<Option<StateRow>> {
         Ok(self
             .db
-            .query_row("SELECT * FROM files WHERE rel=?1", [rel], row_from_sql)
+            .query_row("SELECT rel, file_id, is_dir, size, mtime, hash, sync_id, local_size, local_mtime, max_id, local_inode FROM files WHERE rel=?1", [rel], row_from_sql)
             .optional()?)
     }
 
     pub fn all(&self) -> Result<BTreeMap<String, StateRow>> {
-        let mut st = self.db.prepare("SELECT * FROM files")?;
+        let mut st = self.db.prepare("SELECT rel, file_id, is_dir, size, mtime, hash, sync_id, local_size, local_mtime, max_id, local_inode FROM files")?;
         let rows = st.query_map([], row_from_sql)?;
         let mut out = BTreeMap::new();
         for r in rows {
@@ -321,6 +350,8 @@ fn row_from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<StateRow> {
         sync_id: r.get::<_, i64>(6)? as u64,
         local_size: r.get::<_, i64>(7)? as u64,
         local_mtime: r.get::<_, i64>(8)? as u64,
+        max_id: r.get::<_, i64>(9)? as u64,
+        local_inode: r.get::<_, i64>(10)? as u64,
     })
 }
 
@@ -337,6 +368,7 @@ pub struct RemoteEntry {
     pub hash: String,
     pub file_id: String,
     pub sync_id: u64,
+    pub max_id: u64,
 }
 
 impl RemoteEntry {
@@ -349,15 +381,17 @@ impl RemoteEntry {
             hash: n.hash.clone(),
             file_id: n.file_id.clone(),
             sync_id: n.sync_id,
+            max_id: n.max_id,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LocalInfo {
     pub is_dir: bool,
     pub size: u64,
     pub mtime: u64,
+    pub inode: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -567,10 +601,15 @@ pub fn unix_secs(t: SystemTime) -> u64 {
 
 pub fn local_info(dest: &Path, rel: &str) -> Option<LocalInfo> {
     let m = fs::symlink_metadata(dest.join(rel)).ok()?;
+    #[cfg(unix)]
+    let inode = std::os::unix::fs::MetadataExt::ino(&m);
+    #[cfg(not(unix))]
+    let inode = 0;
     Some(LocalInfo {
         is_dir: m.is_dir(),
         size: m.len(),
         mtime: m.modified().map(unix_secs).unwrap_or(0),
+        inode,
     })
 }
 
@@ -586,11 +625,11 @@ pub struct Outcome {
 }
 
 impl Mirror<'_> {
-    fn path(&self, rel: &str) -> PathBuf {
+    pub(crate) fn path(&self, rel: &str) -> PathBuf {
         self.dest.join(rel)
     }
 
-    fn log(&self, s: &str) {
+    pub(crate) fn log(&self, s: &str) {
         if self.verbose {
             eprintln!("{s}");
         }
@@ -636,7 +675,7 @@ impl Mirror<'_> {
         Ok(())
     }
 
-    fn mkdir(&mut self, rel: &str, out: &mut Outcome) -> Result<()> {
+    pub(crate) fn mkdir(&mut self, rel: &str, out: &mut Outcome) -> Result<()> {
         safe_rel(rel)?;
         let p = self.path(rel);
         if !p.is_dir() {
@@ -664,7 +703,7 @@ impl Mirror<'_> {
         Ok(())
     }
 
-    fn record(&self, e: &RemoteEntry, l: &LocalInfo) -> Result<()> {
+    pub(crate) fn record(&self, e: &RemoteEntry, l: &LocalInfo) -> Result<()> {
         self.db.upsert(&StateRow {
             rel: e.rel.clone(),
             file_id: e.file_id.clone(),
@@ -675,6 +714,8 @@ impl Mirror<'_> {
             sync_id: e.sync_id,
             local_size: if e.is_dir { 0 } else { l.size },
             local_mtime: if e.is_dir { 0 } else { l.mtime },
+            max_id: e.max_id.max(e.sync_id),
+            local_inode: l.inode,
         })
     }
 
@@ -696,7 +737,7 @@ impl Mirror<'_> {
         Ok(())
     }
 
-    fn download(&mut self, e: &RemoteEntry, reason: &str, out: &mut Outcome) -> Result<()> {
+    pub(crate) fn download(&mut self, e: &RemoteEntry, reason: &str, out: &mut Outcome) -> Result<()> {
         match self.download_once(e, reason, out) {
             Ok(()) => Ok(()),
             Err(first) if is_gone(&first) => Err(first),
@@ -777,7 +818,7 @@ impl Mirror<'_> {
 
     /// Apply a server-side move inside the mirror by renaming locally (no download needed)
     /// when our copy is intact; otherwise fall back to trash + fetch.
-    fn rename_local(&mut self, from: &str, to: &str, out: &mut Outcome) -> Result<bool> {
+    pub(crate) fn rename_local(&mut self, from: &str, to: &str, out: &mut Outcome) -> Result<bool> {
         safe_rel(from)?;
         safe_rel(to)?;
         let src = self.path(from);
@@ -891,6 +932,7 @@ fn entry_from_event(rel: String, e: &Event) -> RemoteEntry {
         hash: e.hash.clone(),
         file_id: e.file_id.clone(),
         sync_id: e.sync_id,
+        max_id: e.sync_id,
     }
 }
 
@@ -990,6 +1032,7 @@ mod tests {
             hash: hash.into(),
             file_id: format!("id-{rel}"),
             sync_id: 1,
+            max_id: 1,
         }
     }
     fn dir(rel: &str) -> RemoteEntry {
@@ -1001,6 +1044,7 @@ mod tests {
             hash: String::new(),
             file_id: format!("id-{rel}"),
             sync_id: 1,
+            max_id: 1,
         }
     }
     fn row(e: &RemoteEntry, local_size: u64, local_mtime: u64) -> StateRow {
@@ -1014,6 +1058,8 @@ mod tests {
             sync_id: e.sync_id,
             local_size,
             local_mtime,
+            max_id: e.max_id,
+            local_inode: 0,
         }
     }
     fn lf(size: u64, mtime: u64) -> Option<LocalInfo> {
@@ -1021,6 +1067,7 @@ mod tests {
             is_dir: false,
             size,
             mtime,
+            inode: 0,
         })
     }
     fn kinds(p: &Plan) -> Vec<String> {
@@ -1123,6 +1170,7 @@ mod tests {
                     is_dir: true,
                     size: 0,
                     mtime: 0,
+                    inode: 0,
                 })
             } else {
                 lf(1, 1)
@@ -1140,6 +1188,7 @@ mod tests {
                 is_dir: true,
                 size: 0,
                 mtime: 0,
+                inode: 0,
             })
         });
         assert_eq!(kinds(&p), ["trash f", "get f new"]);
@@ -1208,6 +1257,7 @@ mod tests {
             home: home.clone(),
             test_root: test_root.clone(),
             allow_any,
+            allow_nonempty: false,
             forbidden: vec![official.clone(), link.clone()],
         };
         let r = "/mydrive/T";

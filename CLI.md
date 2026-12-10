@@ -89,8 +89,8 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 |---|---|---|
 | `sdrive get PATH [DEST] [-r]` | P2+ | Download single files or folders ad hoc (MD4-checked against `file_hash`). Never overwrites unless `--force`. |
 | `sdrive cat PATH` | P2 | Stream a file to stdout. |
-| `sdrive put LOCAL PATH [--dry-run]` | P3 | Upload (dedup via `refer`, resumable, delta later). Refuses to overwrite a newer server version unless `--force`. |
-| `sdrive mkdir / mv / rm` | P3 | With `--dry-run`; `rm` moves to the Drive recycle bin, never hard-deletes. |
+| `sdrive put LOCAL PATH [--force]` | **now** | Upload one file (streamed, MD4 and mtime sent). Refuses to replace an existing server file unless `--force`. Resume, dedup (`refer`) and delta uploads: later. |
+| `sdrive mkdir / mv / rm` | **now** | `rm` moves to the Drive recycle bin, never hard-deletes; `mv`/`rm` send the version you saw, so the server refuses if it changed meanwhile. |
 
 ### Sync
 
@@ -100,7 +100,7 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 | `sdrive pull … --watch [--interval S]` | **now** | After the mirror, follow the change journal: downloads new/changed files, applies server renames/moves as local renames (no re-download when the local copy is intact), moves server deletions to `LOCAL/.trash/<run>/`. Long poll with an own session (`sdrive login`), polling otherwise. |
 | `sdrive pull … --once` | **now** | Apply only the journal since the saved cursor and exit (fast incremental update for cron). |
 | `sdrive verify LOCAL` | **now** | Re-list the server folder and compare every local file by size, MD4 and mtime. Exit 2 on any difference. |
-| `sdrive sync LOCAL REMOTE [--dry-run] [--conflict newer\|keep-both\|server\|local\|ask]` | P3 | Two-way sync with a three-way merge (base state in sdrive's own SQLite, never the official client's). Default conflict policy `keep-both` (rename the loser like the official client: `name (conflict copy …).ext`). |
+| `sdrive sync LOCAL REMOTE [--dry-run] [--conflict keep-both\|newer\|server\|local] [--watch] [--max-deletes N] [--init-existing]` | **now** | Two-way sync, three-way merge against sdrive's own state DB (`LOCAL/.sdrive/state.sqlite`). Renames are replayed as renames (server: file id; local: inode). Conflicts keep both by default (`name (conflict <host> <date>).ext` on both sides). A delete never wins over an edit made on the other side. Local deletions go to `LOCAL/.trash/<run>/`, server deletions to the Drive recycle bin. Files changed in the last `--settle` seconds wait for the next run. `--watch` re-syncs on any change (polling). |
 | `sdrive sync status [PAIR]` | P3 | Truthful per-pair state: cursor vs head, local scan backlog, conflicts. |
 | `sdrive service install\|uninstall\|start\|stop\|logs` | P3 | Run the configured sync pairs in the background: a `launchd` agent on macOS (`~/Library/LaunchAgents`), a `systemd --user` unit on Linux. Status through `sdrive status --own` or a local socket. |
 
@@ -117,6 +117,19 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 - Nothing is deleted: server deletions, local edits that would be overwritten, and items in the way are moved to `LOCAL/.trash/<run>/`.
 - Limits: `--max-files 2000` and `--max-bytes 2G` by default; the plan is shown and the run refused when it is bigger.
 - Every downloaded file is written to `.sdrive/tmp/<id>.part`, checked (size + MD4), given the server mtime, then renamed into place.
+
+## Phase-3 safety rules (writes)
+
+- Writes (`upload`, `rename`, `remove`) are only sent through a guard that requires every path to
+  be equal to or below a `--write-root` (default `/mydrive/sdrive-test`), with no `..` or `.`
+  parts. The read-only allow-list for every other command is unchanged.
+- Writes only ever use sdrive's own session (`sdrive login`), never the official client's.
+- `sync` refuses: a local folder that is suddenly empty while files were synced before (unmounted
+  disk), a run deleting more than `--max-deletes` (default 20), a local folder under `~/Library`
+  or the official sync folders, and (without `--init-existing`) a non-empty folder it did not
+  create.
+- Before every upload `sync` re-reads the server version; if it changed since the plan, the file
+  is left for the next run (uploads are last-writer-wins on the server).
 
 ## Configuration and state (planned layout)
 

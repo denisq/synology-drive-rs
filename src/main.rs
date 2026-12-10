@@ -144,6 +144,37 @@ enum Cmd {
         #[arg(long, hide = true)]
         from_cursor: Option<u64>,
     },
+    /// Two-way sync of a local folder with a Drive folder (remote under --write-root, local under
+    /// ~/SynologyDriveTest; needs `sdrive login`).
+    Sync {
+        /// Local folder (new, empty, or an existing sdrive folder for the same remote).
+        local: std::path::PathBuf,
+        /// Drive folder, e.g. /mydrive/sdrive-test (created if missing).
+        remote: String,
+        /// Show the plan and stop.
+        #[arg(long)]
+        dry_run: bool,
+        /// What to do when both sides changed the same file.
+        #[arg(long, value_enum, default_value_t = synology_drive_rs::sync::ConflictPolicy::KeepBoth)]
+        conflict: synology_drive_rs::sync::ConflictPolicy,
+        /// Refuse a run that would delete more than this many items (local trash + server bin).
+        #[arg(long, default_value_t = 20)]
+        max_deletes: usize,
+        /// Keep running: sync again every --interval seconds.
+        #[arg(long)]
+        watch: bool,
+        #[arg(long, default_value_t = 15)]
+        interval: u64,
+        /// Leave files modified in the last N seconds for the next run (still being written).
+        #[arg(long, default_value_t = 3)]
+        settle: u64,
+        /// Allow a local folder outside ~/SynologyDriveTest (official sync folders stay forbidden).
+        #[arg(long)]
+        allow_any_dest: bool,
+        /// First sync of a folder that already holds files (merged; a first run never deletes).
+        #[arg(long)]
+        init_existing: bool,
+    },
     /// Create a folder on the NAS (only under --write-root; needs `sdrive login`).
     Mkdir { path: String },
     /// Upload a local file to the NAS (only under --write-root; needs `sdrive login`).
@@ -447,6 +478,32 @@ fn run(cli: &Cli) -> Result<i32> {
             },
         ),
         Cmd::Verify { local } => verify(cli, local),
+        Cmd::Sync {
+            local,
+            remote,
+            dry_run,
+            conflict,
+            max_deletes,
+            watch,
+            interval,
+            settle,
+            allow_any_dest,
+            init_existing,
+        } => two_way(
+            cli,
+            local,
+            remote,
+            &SyncOpts {
+                dry_run: *dry_run,
+                conflict: *conflict,
+                max_deletes: *max_deletes,
+                watch: *watch,
+                interval: *interval,
+                settle: *settle,
+                allow_any_dest: *allow_any_dest,
+                init_existing: *init_existing,
+            },
+        ),
         Cmd::Mkdir { path } => {
             let mut c = connect_for_writes(cli)?;
             let p = drive_path(path);
@@ -1000,6 +1057,7 @@ fn dest_policy(allow_any: bool) -> DestPolicy {
         test_root: home.join("SynologyDriveTest"),
         home,
         allow_any,
+        allow_nonempty: false,
         forbidden,
     }
 }
@@ -1290,6 +1348,219 @@ fn verify(cli: &Cli, local: &std::path::Path) -> Result<i32> {
         );
     }
     Ok(if good { EXIT_OK } else { EXIT_PENDING })
+}
+
+// ---------------------------------------------------------------------------------------------
+// sync (phase 3)
+// ---------------------------------------------------------------------------------------------
+
+struct SyncOpts {
+    dry_run: bool,
+    conflict: synology_drive_rs::sync::ConflictPolicy,
+    max_deletes: usize,
+    watch: bool,
+    interval: u64,
+    settle: u64,
+    allow_any_dest: bool,
+    init_existing: bool,
+}
+
+fn host_tag() -> String {
+    let h = std::process::Command::new("hostname")
+        .arg("-s")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
+        .unwrap_or_default();
+    let h: String = h.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    if h.is_empty() { "this-mac".into() } else { h }
+}
+
+fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Result<i32> {
+    use synology_drive_rs::sync;
+    let remote = drive_path(remote);
+    let dest = absolute(local)?;
+    let mut client = connect_for_writes(cli)?;
+    client.check_write_path(&remote)?;
+    let mut policy = dest_policy(o.allow_any_dest);
+    policy.allow_nonempty = o.init_existing;
+    let kind = mirror::check_destination(&dest, &remote, &policy)?;
+
+    match client.stat(&remote) {
+        Ok(n) if client::Node::from(&n).is_dir() => {}
+        Ok(_) => bail!("{remote} is a file, not a folder"),
+        Err(e) if mirror::is_gone(&e) => {
+            if o.dry_run {
+                eprintln!("(would create {remote} on the NAS)");
+            } else {
+                client.mkdir(&remote)?;
+                eprintln!("created {remote} on the NAS");
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    if !o.dry_run {
+        std::fs::create_dir_all(&dest)?;
+    }
+    let host = host_tag();
+    let mut last_signature = String::new();
+    let mut busy_runs = 0u32;
+    loop {
+        let head = client.journal_head(&remote)?;
+        let mut skipped = Vec::new();
+        let remote_tree: Vec<_> = if o.dry_run && client.stat(&remote).is_err() {
+            Vec::new()
+        } else {
+            mirror::walk(&mut client, &remote, 100_000, &mut skipped)?
+                .into_iter()
+                .filter(|e| !e.rel.split('/').any(sync::ignored))
+                .collect()
+        };
+        let now = mirror::unix_secs(std::time::SystemTime::now());
+        let mut unstable = std::collections::BTreeSet::new();
+        let local_tree = if dest.exists() {
+            sync::scan_local(&dest, o.settle, now, &mut skipped, &mut unstable)?
+        } else {
+            Vec::new()
+        };
+        for sk in &skipped {
+            eprintln!("warning: skipping {sk}");
+        }
+        // Cheap change detection for --watch: journal head + local sizes/mtimes/inodes.
+        let signature = format!(
+            "{head}|{}",
+            local_tree
+                .iter()
+                .map(|e| format!("{}:{}:{}:{}", e.rel, e.size, e.mtime, e.inode))
+                .collect::<Vec<_>>()
+                .join("|")
+        );
+        if o.watch && signature == last_signature && unstable.is_empty() {
+            std::thread::sleep(Duration::from_secs(o.interval.max(3)));
+            continue;
+        }
+
+        let db = if kind == DestKind::Ours || dest.join(mirror::STATE_DIR).exists() {
+            Some(StateDb::open(&dest)?)
+        } else {
+            None
+        };
+        let base = match &db {
+            Some(d) => d.all()?,
+            None => Default::default(),
+        };
+        let synced_files = base.values().filter(|r| !r.is_dir).count();
+        if synced_files > 0 && local_tree.is_empty() {
+            bail!(
+                "{} is empty but {synced_files} file(s) were synced before; refusing to delete them on the NAS \
+                 (folder unmounted or wiped?). Restore it, or delete .sdrive to start over.",
+                dest.display()
+            );
+        }
+        // A recent mtime only means "being written" if the file differs from what we last synced.
+        unstable.retain(|rel| {
+            let le = local_tree.iter().find(|e| &e.rel == rel);
+            !matches!((le, base.get(rel)), (Some(le), Some(b)) if le.size == b.local_size && le.mtime == b.local_mtime)
+        });
+        let oracle = sync::content_oracle(&dest);
+        let plan = sync::plan_sync(&remote_tree, &local_tree, &base, o.conflict, &unstable, &oracle);
+        let deletes = plan.deletes();
+        if !cli.json {
+            // Real runs log each action as it happens; the plan itself is only shown for --dry-run.
+            for a in plan.actions.iter().filter(|_| o.dry_run) {
+                if !matches!(a, sync::SyncAction::Adopt { .. } | sync::SyncAction::Forget { .. }) {
+                    println!("{}", sync::describe(a));
+                }
+            }
+            for d in &plan.deferred {
+                println!("wait    {d}  (still being written)");
+            }
+        }
+        if deletes > o.max_deletes {
+            bail!(
+                "this run would delete {deletes} item(s) (> --max-deletes {}); review with --dry-run and raise the limit if intended",
+                o.max_deletes
+            );
+        }
+        if o.dry_run {
+            let (n, bytes) = plan.transfers();
+            if cli.json {
+                print_json(&json!({ "remote": remote, "local": dest, "head": head, "plan": plan }))?;
+            } else {
+                eprintln!(
+                    "dry run: {} action(s), {n} transfer(s) ({} to download), {deletes} deletion(s); nothing changed",
+                    plan.actions
+                        .iter()
+                        .filter(|a| !matches!(a, sync::SyncAction::Adopt { .. } | sync::SyncAction::Forget { .. }))
+                        .count(),
+                    fmt::size(bytes)
+                );
+            }
+            return Ok(EXIT_OK);
+        }
+        let db = match db {
+            Some(d) => d,
+            None => {
+                let d = StateDb::open(&dest)?;
+                d.set_meta("remote_root", &remote)?;
+                d
+            }
+        };
+        db.set_meta("mode", "sync")?;
+        let mut syncer = sync::Syncer {
+            m: Mirror {
+                dest: dest.clone(),
+                db,
+                client: &mut client,
+                run_id: run_id(),
+                verbose: !cli.json,
+            },
+            remote_root: remote.clone(),
+            host: host.clone(),
+        };
+        let mut out = sync::SyncOutcome::default();
+        syncer.apply(&plan, &mut out)?;
+        syncer.m.db.set_cursor(head)?;
+        if cli.json {
+            print_json(&json!({ "remote": remote, "local": dest, "result": out }))?;
+        } else if !plan.is_noop() || !o.watch {
+            eprintln!(
+                "sync: {} down, {} up, {} renamed, {} folders created, {} trashed locally, {} removed on NAS, {} conflict(s), {} failed",
+                out.downloaded,
+                out.uploaded,
+                out.renamed_local + out.renamed_remote,
+                out.created_local + out.created_remote,
+                out.trashed_local,
+                out.removed_remote,
+                out.conflicts.len(),
+                out.failed.len()
+            );
+        }
+        if !o.watch {
+            return Ok(if out.failed.is_empty() { EXIT_OK } else { EXIT_ERROR });
+        }
+        // Re-scan soon after changes (our own writes changed the journal and local files), but
+        // never spin: after 5 busy runs in a row, wait the full interval.
+        // Deferred files (still being written) must be looked at again once they settle.
+        last_signature = if plan.is_noop() && plan.deferred.is_empty() {
+            signature
+        } else {
+            String::new()
+        };
+        busy_runs = if plan.is_noop() { 0 } else { busy_runs + 1 };
+        if busy_runs >= 5 {
+            eprintln!(
+                "warning: 5 sync runs in a row found work; slowing down to every {}s",
+                o.interval.max(3)
+            );
+            busy_runs = 0;
+        }
+        std::thread::sleep(Duration::from_secs(if plan.is_noop() || busy_runs == 0 {
+            o.interval.max(3)
+        } else {
+            1
+        }));
+    }
 }
 
 #[cfg(test)]

@@ -7,10 +7,10 @@ headless Drive client; this project is building one, starting with a strictly **
 > **Unofficial and vibe coded.** This project is not affiliated with, endorsed by, or supported by
 > Synology Inc. It was built with an AI coding assistant by reverse-engineering the protocol of the
 > official Synology Drive Client (8.2.1 for macOS) and testing against one NAS (DSM 7.4, Drive
-> Server 4.0.4). It comes with **no warranty**. The current version only reads from your NAS, but
-> use it knowingly. Feedback, bug reports and pull requests are very welcome.
+> Server 4.0.4). It comes with **no warranty**. Write commands only touch the folder you allow
+> (`--write-root`, default `/mydrive/sdrive-test`), but use them knowingly. Feedback, bug reports and pull requests are very welcome.
 
-## What works today (phases 1 and 2: never writes to the NAS)
+## What works today
 
 ```console
 $ sdrive info
@@ -58,6 +58,10 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
   mtimes, a state database, per-file resume after interruption, and nothing ever deleted locally
   (it goes to `.trash`). `--watch` keeps following the server's change journal; `--once` applies it
   once. `verify LOCAL` re-checks a mirror against the server.
+- **Two-way sync** (`sync LOCAL REMOTE`, phase 3): three-way merge, renames kept as renames,
+  conflicts keep both copies, deletions go to `.trash` / the Drive recycle bin, `--watch`,
+  `--dry-run`, mass-delete and empty-folder guards. Writes are confined to `--write-root`
+  (default `/mydrive/sdrive-test`) and need `sdrive login`. Plus `put`, `mkdir`, `mv`, `rm`.
 - `--json` on every command, exit codes for scripts (see [CLI.md](CLI.md)).
 - Without `sdrive login`, the tool can reuse the official client's session (it copies its database
   and opens the copy read-only). Requests are limited to an allow-list of read actions.

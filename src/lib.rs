@@ -9,3 +9,4 @@ pub mod mirror;
 pub mod official;
 pub mod pobject;
 pub mod profile;
+pub mod sync;
