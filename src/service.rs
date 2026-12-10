@@ -26,6 +26,15 @@ pub struct ServiceSpec {
     pub max_deletes: usize,
     pub write_roots: Vec<String>,
     pub binary: PathBuf,
+    /// Pass `--allow-any-dest` (local folder outside ~/SynologyDriveTest).
+    #[serde(default)]
+    pub allow_any_dest: bool,
+    /// Pass `--init-existing` (first sync of a folder that already holds files).
+    #[serde(default)]
+    pub init_existing: bool,
+    /// Stopped by `sdrive service pause` (agent unloaded, plist parked).
+    #[serde(default)]
+    pub paused: bool,
 }
 
 fn home() -> PathBuf {
@@ -73,6 +82,12 @@ pub fn args(spec: &ServiceSpec) -> Vec<String> {
         "--max-deletes".into(),
         spec.max_deletes.to_string(),
     ]);
+    if spec.allow_any_dest {
+        a.push("--allow-any-dest".into());
+    }
+    if spec.init_existing {
+        a.push("--init-existing".into());
+    }
     a
 }
 
@@ -309,6 +324,63 @@ pub fn uninstall(label: &str) -> Result<()> {
     save_registry(&reg)
 }
 
+fn parked_path(label: &str) -> PathBuf {
+    home()
+        .join("Library/LaunchAgents")
+        .join(format!("{label}.plist.paused"))
+}
+
+/// Stop the agent and keep it from starting at login, without forgetting the pair.
+pub fn pause(label: &str) -> Result<()> {
+    let mut reg = registry()?;
+    let spec = reg.get_mut(label).context("no such background sync")?;
+    if cfg!(target_os = "macos") {
+        let _ = run("launchctl", &["bootout", &format!("gui/{}/{label}", uid()?)]);
+        if plist_path(label).exists() {
+            std::fs::rename(plist_path(label), parked_path(label))?;
+        }
+    } else if cfg!(target_os = "linux") {
+        run(
+            "systemctl",
+            &["--user", "disable", "--now", &format!("{label}.service")],
+        )?;
+    }
+    spec.paused = true;
+    save_registry(&reg)
+}
+
+pub fn resume(label: &str) -> Result<()> {
+    let mut reg = registry()?;
+    let spec = reg.get_mut(label).context("no such background sync")?;
+    if cfg!(target_os = "macos") {
+        if parked_path(label).exists() {
+            std::fs::rename(parked_path(label), plist_path(label))?;
+        } else if !plist_path(label).exists() {
+            std::fs::write(plist_path(label), plist(spec))?;
+        }
+        let domain = format!("gui/{}", uid()?);
+        let _ = run("launchctl", &["bootout", &format!("{domain}/{label}")]);
+        run(
+            "launchctl",
+            &["bootstrap", &domain, &plist_path(label).to_string_lossy()],
+        )?;
+    } else if cfg!(target_os = "linux") {
+        run("systemctl", &["--user", "enable", "--now", &format!("{label}.service")])?;
+    }
+    spec.paused = false;
+    save_registry(&reg)
+}
+
+/// Restart the agent: it runs a full pass right away ("Sync now").
+pub fn restart(label: &str) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        run("launchctl", &["kickstart", "-k", &format!("gui/{}/{label}", uid()?)])?;
+    } else if cfg!(target_os = "linux") {
+        run("systemctl", &["--user", "restart", &format!("{label}.service")])?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct AgentState {
     pub loaded: bool,
@@ -390,6 +462,9 @@ mod tests {
             max_deletes: 20,
             write_roots: vec!["/mydrive/sdrive-test".into()],
             binary: "/Users/x/.cargo/bin/sdrive".into(),
+            allow_any_dest: false,
+            init_existing: true,
+            paused: false,
         }
     }
 

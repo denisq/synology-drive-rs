@@ -130,6 +130,22 @@ local network; if no prompt appears, add `~/Applications/sdrive.app` with "+" in
 Privacy & Security → Local Network. Verified: the agent connected after that, and the permission
 survived reinstalling (new code signature, same bundle id).
 
+`sdrive service pause|resume|restart LOCAL`: pause unloads the agent and parks its plist (it stays
+off across logins), resume brings it back, restart runs a full pass at once ("Sync now").
+
+**Change notifications.** `--watch` (and so the agent) sleeps until something happens: FSEvents
+on the local folder (via the `notify` crate; `.sdrive` and `.trash` are ignored) and the server's
+long poll on a second connection. A burst of events is coalesced (1.5 s of quiet) into one pass.
+Measured: a file saved on the Mac reached the NAS in 4 s, a local rename was replayed on the NAS in
+2 s. Changes made with **the same session** (for example `sdrive put` while the agent runs) do not
+wake the long poll; changes from other devices are expected to. A cheap re-check (one request when
+nothing changed) every 60 s covers that case. Passes on one folder are serialised with a lock file
+(`.sdrive/lock`), so a manual `sdrive sync` never overlaps the agent.
+
+**Desktop app.** `sdrive-ui` (build with `--features ui`) shows the sync tasks, their status and
+last result, and drives `sdrive service …`, `sdrive status` and `sdrive login --password-stdin`.
+`SDRIVE_UI_PAGE=tasks|add|activity|official|account` opens a given page (for screenshots).
+
 The supervised `--watch` loop never exits on errors (sleeping NAS, network change, refused run):
 it logs, reconnects and backs off up to 5 minutes. A pass where nothing changed costs one request
 (journal head) plus a local scan.

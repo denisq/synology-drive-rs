@@ -72,7 +72,12 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
   `--dry-run`, mass-delete and empty-folder guards. Writes are confined to `--write-root`
   (default `/mydrive/sdrive-test`) and need `sdrive login`. Plus `put`, `mkdir`, `mv`, `rm`.
 - **Background service** (`service install LOCAL REMOTE`): a launchd agent that keeps a folder in
-  sync, restarts at login and after crashes, and reports its state with `service list`.
+  sync, restarts at login and after crashes, and reports its state with `service list`. It reacts
+  to changes within seconds: macOS file-system events (FSEvents) for the folder and the server's
+  long poll for the NAS, with a cheap safety re-check every 60 s. `pause`, `resume`, `restart`.
+- **Desktop app** (`sdrive-ui`): sync tasks with live status, *Sync now*, pause/resume, a "New sync
+  task" dialog with a folder picker, the activity log, the official-client diagnosis with a "Copy
+  report" button, and login. Every action goes through the `sdrive` CLI and its safety rules.
 - `--json` on every command, exit codes for scripts (see [CLI.md](CLI.md)).
 - Without `sdrive login`, the tool can reuse the official client's session (it copies its database
   and opens the copy read-only). Requests are limited to an allow-list of read actions.
@@ -83,7 +88,8 @@ Needs [Rust](https://rustup.rs) (stable, edition 2024).
 
 ```sh
 git clone https://github.com/denisq/synology-drive-rs && cd synology-drive-rs
-cargo install --path .     # installs `sdrive` into ~/.cargo/bin
+cargo install --path .                 # the CLI `sdrive`, into ~/.cargo/bin
+cargo install --path . --features ui   # also the desktop app `sdrive-ui`
 cargo test
 ```
 

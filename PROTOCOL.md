@@ -329,6 +329,11 @@ huge id: the reply's `next_sync_id` is then the head **[live]**. Do not use `get
 - Without `profile_digest` the server answers at once with `profile_changed: 1` and the current
   digest. Send that digest from then on.
 - `changes` lists the view ids that changed; then fetch the events with `pull_event`.
+- Changes committed by the **same session** that is long-polling did not wake it (a file uploaded
+  with that session was only picked up by the next periodic check). Presumably the server skips the
+  committing session, as a sync client does not need to hear about its own uploads. Not yet
+  confirmed that changes from another session wake it (needs a second session or a change made in
+  DSM / the web portal).
 - Measured: with the digest and `sync_id = head + 1`, a 120 s poll blocked for the full 120 s when
   nothing changed. A watch session made 11 requests in 140 s.
 - `sdrive` only long-polls with its own session (`sdrive login`), so it never competes with the

@@ -11,3 +11,4 @@ pub mod pobject;
 pub mod profile;
 pub mod service;
 pub mod sync;
+pub mod watch;

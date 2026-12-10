@@ -1,0 +1,986 @@
+//! `sdrive-ui`: a small desktop app for sdrive's background syncs.
+//!
+//! Every action goes through the `sdrive` command-line tool, so the CLI's safety rules (write
+//! roots, own session only, dry-run validation, delete limits) apply to the app as well. The app
+//! itself only reads: the service registry, each pair's state database (read-only) and its log.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Theme, Visuals};
+use synology_drive_rs::service::{self, AgentState, ServiceSpec};
+use synology_drive_rs::{fmt, profile};
+
+// ---------------------------------------------------------------------------------------------
+// Look
+// ---------------------------------------------------------------------------------------------
+
+struct Palette {
+    content: Color32,
+    chrome: Color32,
+    card: Color32,
+    separator: Color32,
+    text: Color32,
+    text2: Color32,
+    accent: Color32,
+    green: Color32,
+    orange: Color32,
+    red: Color32,
+    gray: Color32,
+}
+
+const LIGHT: Palette = Palette {
+    content: Color32::from_rgb(244, 246, 249),
+    chrome: Color32::from_rgb(232, 236, 242),
+    card: Color32::WHITE,
+    separator: Color32::from_rgb(218, 223, 230),
+    text: Color32::from_rgb(33, 37, 43),
+    text2: Color32::from_rgb(105, 112, 122),
+    accent: Color32::from_rgb(33, 118, 210),
+    green: Color32::from_rgb(46, 160, 67),
+    orange: Color32::from_rgb(214, 126, 0),
+    red: Color32::from_rgb(207, 48, 42),
+    gray: Color32::from_rgb(140, 146, 155),
+};
+
+const DARK: Palette = Palette {
+    content: Color32::from_rgb(28, 30, 34),
+    chrome: Color32::from_rgb(36, 39, 44),
+    card: Color32::from_rgb(42, 45, 51),
+    separator: Color32::from_rgb(60, 64, 71),
+    text: Color32::from_rgb(232, 235, 240),
+    text2: Color32::from_rgb(150, 156, 165),
+    accent: Color32::from_rgb(64, 150, 240),
+    green: Color32::from_rgb(70, 200, 100),
+    orange: Color32::from_rgb(255, 165, 40),
+    red: Color32::from_rgb(255, 90, 80),
+    gray: Color32::from_rgb(140, 146, 155),
+};
+
+fn pal(ui: &egui::Ui) -> &'static Palette {
+    if ui.visuals().dark_mode { &DARK } else { &LIGHT }
+}
+
+fn visuals(p: &Palette, dark: bool) -> Visuals {
+    let mut v = if dark { Visuals::dark() } else { Visuals::light() };
+    v.panel_fill = p.content;
+    v.window_fill = p.card;
+    v.window_stroke = Stroke::new(1.0, p.separator);
+    v.window_corner_radius = CornerRadius::same(12);
+    v.extreme_bg_color = p.content; // text fields: light grey on white cards
+    v.text_edit_bg_color = Some(p.content);
+    v.faint_bg_color = p.chrome;
+    v.hyperlink_color = p.accent;
+    v.selection.bg_fill = p.accent;
+    v.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    for st in [
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        st.corner_radius = CornerRadius::same(6);
+        st.expansion = 0.0;
+    }
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    v
+}
+
+/// "0 down, 1 up, 0 renamed, …" -> "1 up"; all zero -> "no changes".
+fn short_result(r: &str) -> String {
+    if r.is_empty() {
+        return "-".into();
+    }
+    let parts: Vec<&str> = r.split(", ").filter(|p| !p.trim_start().starts_with("0 ")).collect();
+    if parts.is_empty() {
+        "no changes".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn card_frame(ui: &egui::Ui) -> egui::Frame {
+    let p = pal(ui);
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(Stroke::new(1.0, p.separator))
+        .corner_radius(10)
+        .inner_margin(egui::Margin::same(14))
+}
+
+fn primary(text: &str) -> egui::Button<'static> {
+    egui::Button::new(RichText::new(text.to_owned()).color(Color32::WHITE)).fill(LIGHT.accent)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Data (refreshed in the background)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct TaskView {
+    spec: Option<ServiceSpec>,
+    running: bool,
+    loaded: bool,
+    pid: Option<u64>,
+    last_check: Option<u64>,
+    last_sync: Option<u64>,
+    last_result: String,
+    last_error: String,
+    files: u64,
+}
+
+#[derive(Clone, Default)]
+struct Snapshot {
+    account: Option<String>,
+    tasks: Vec<TaskView>,
+}
+
+/// Read a pair's state database without writing to it.
+fn read_state(local: &Path) -> (Option<u64>, Option<u64>, String, String, u64) {
+    let db = local.join(".sdrive/state.sqlite");
+    let Ok(c) = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return (None, None, String::new(), String::new(), 0);
+    };
+    let meta = |k: &str| -> String {
+        c.query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| r.get::<_, String>(0))
+            .unwrap_or_default()
+    };
+    let files: i64 = c
+        .query_row("SELECT count(*) FROM files WHERE is_dir = 0", [], |r| r.get(0))
+        .unwrap_or(0);
+    (
+        meta("last_check").parse().ok(),
+        meta("last_sync").parse().ok(),
+        meta("last_result"),
+        meta("last_error"),
+        files as u64,
+    )
+}
+
+fn load_snapshot() -> Snapshot {
+    let account = profile::Profile::load().ok().flatten().map(|p| p.account());
+    let mut tasks = Vec::new();
+    for spec in service::registry().unwrap_or_default().into_values() {
+        let AgentState {
+            loaded, running, pid, ..
+        } = service::state(&spec.label);
+        let (last_check, last_sync, last_result, last_error, files) = read_state(&spec.local);
+        tasks.push(TaskView {
+            spec: Some(spec),
+            running,
+            loaded,
+            pid,
+            last_check,
+            last_sync,
+            last_result,
+            last_error,
+            files,
+        });
+    }
+    Snapshot { account, tasks }
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn ago(t: Option<u64>) -> String {
+    let Some(t) = t else { return "never".into() };
+    let d = now().saturating_sub(t);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86_399 => format!("{} h ago", d / 3600),
+        _ => format!("{} UTC", fmt::utc(t)),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Running the CLI
+// ---------------------------------------------------------------------------------------------
+
+/// The `sdrive` next to this app, else the one on PATH (or in ~/.cargo/bin).
+fn sdrive_bin() -> PathBuf {
+    if let Ok(me) = std::env::current_exe() {
+        let sib = me.with_file_name("sdrive");
+        if sib.exists() {
+            return sib;
+        }
+    }
+    let cargo = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cargo/bin/sdrive");
+    if cargo.exists() { cargo } else { PathBuf::from("sdrive") }
+}
+
+fn run_cli(args: &[String], stdin: Option<String>) -> Result<String, String> {
+    let mut cmd = Command::new(sdrive_bin());
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("cannot run sdrive: {e}"))?;
+    if let Some(input) = stdin
+        && let Some(mut si) = child.stdin.take()
+    {
+        use std::io::Write;
+        let _ = si.write_all(format!("{input}\n").as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if out.status.success() || out.status.code() == Some(2) {
+        Ok(text)
+    } else {
+        Err(text.trim().to_owned())
+    }
+}
+
+type Shared<T> = Arc<Mutex<T>>;
+
+/// Run a CLI command on a thread; the result lands in `slot`.
+fn spawn_cli(
+    args: Vec<String>,
+    stdin: Option<String>,
+    slot: Shared<Option<Result<String, String>>>,
+    ctx: egui::Context,
+) {
+    *slot.lock().unwrap() = None;
+    std::thread::spawn(move || {
+        let r = run_cli(&args, stdin);
+        *slot.lock().unwrap() = Some(r);
+        ctx.request_repaint();
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// App
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Tasks,
+    Activity,
+    Official,
+    Account,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Conflict {
+    KeepBoth,
+    Newer,
+    Server,
+    Local,
+}
+
+impl Conflict {
+    fn arg(self) -> &'static str {
+        match self {
+            Self::KeepBoth => "keep-both",
+            Self::Newer => "newer",
+            Self::Server => "server",
+            Self::Local => "local",
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::KeepBoth => "Keep both copies (recommended)",
+            Self::Newer => "Newer modification time wins",
+            Self::Server => "NAS version wins",
+            Self::Local => "This Mac's version wins",
+        }
+    }
+}
+
+struct AddForm {
+    local: String,
+    remote: String,
+    conflict: Conflict,
+    merge_existing: bool,
+    outside_test_root: bool,
+    result: Shared<Option<Result<String, String>>>,
+    running: bool,
+}
+
+struct LoginForm {
+    host: String,
+    user: String,
+    password: String,
+    otp: String,
+    trust_cert: bool,
+    result: Shared<Option<Result<String, String>>>,
+    running: bool,
+}
+
+struct App {
+    page: Page,
+    snap: Shared<Snapshot>,
+    add: Option<AddForm>,
+    confirm_remove: Option<ServiceSpec>,
+    login: LoginForm,
+    activity_label: Option<String>,
+    activity_text: String,
+    activity_at: Option<Instant>,
+    official: Shared<Option<Result<String, String>>>,
+    official_running: bool,
+    action: Shared<Option<Result<String, String>>>,
+    toast: Option<(String, bool, Instant)>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let ctx = &cc.egui_ctx;
+        ctx.set_visuals_of(Theme::Light, visuals(&LIGHT, false));
+        ctx.set_visuals_of(Theme::Dark, visuals(&DARK, true));
+        ctx.global_style_mut(|s| {
+            s.spacing.button_padding = egui::vec2(10.0, 5.0);
+            s.spacing.item_spacing = egui::vec2(8.0, 7.0);
+            s.spacing.interact_size.y = 26.0;
+        });
+        let snap: Shared<Snapshot> = Arc::new(Mutex::new(load_snapshot()));
+        // Refresh every 2 s in the background (launchctl and SQLite reads stay off the UI thread).
+        {
+            let snap = snap.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_secs(2));
+                    let s = load_snapshot();
+                    *snap.lock().unwrap() = s;
+                    ctx.request_repaint();
+                }
+            });
+        }
+        let official = synology_drive_rs::official::Snapshot::take()
+            .ok()
+            .and_then(|s| s.connection().ok());
+        let login = LoginForm {
+            host: official
+                .as_ref()
+                .map(|c| {
+                    if c.server_ip.is_empty() {
+                        c.host_name.clone()
+                    } else {
+                        c.server_ip.clone()
+                    }
+                })
+                .unwrap_or_default(),
+            user: official.as_ref().map(|c| c.username.clone()).unwrap_or_default(),
+            password: String::new(),
+            otp: String::new(),
+            trust_cert: false,
+            result: Arc::new(Mutex::new(None)),
+            running: false,
+        };
+        // SDRIVE_UI_PAGE=activity|official|account|add opens that page (handy for screenshots).
+        let start = std::env::var("SDRIVE_UI_PAGE").unwrap_or_default();
+        let page = match start.as_str() {
+            "activity" => Page::Activity,
+            "official" => Page::Official,
+            "account" => Page::Account,
+            _ => Page::Tasks,
+        };
+        let mut app = Self {
+            page,
+            snap,
+            add: None,
+            confirm_remove: None,
+            login,
+            activity_label: None,
+            activity_text: String::new(),
+            activity_at: None,
+            official: Arc::new(Mutex::new(None)),
+            official_running: false,
+            action: Arc::new(Mutex::new(None)),
+            toast: None,
+        };
+        if start == "official" {
+            app.official_running = true;
+            spawn_cli(vec!["status".into()], None, app.official.clone(), ctx.clone());
+        }
+        if start == "add" {
+            app.add = Some(AddForm {
+                local: format!("{}/SynologyDriveTest/", std::env::var("HOME").unwrap_or_default()),
+                remote: "/mydrive/sdrive-test".into(),
+                conflict: Conflict::KeepBoth,
+                merge_existing: false,
+                outside_test_root: false,
+                result: Arc::new(Mutex::new(None)),
+                running: false,
+            });
+        }
+        app
+    }
+
+    fn act(&mut self, ctx: &egui::Context, args: Vec<String>) {
+        spawn_cli(args, None, self.action.clone(), ctx.clone());
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        ui.add_space(14.0);
+        ui.label(RichText::new("sdrive").size(22.0).strong().color(p.text));
+        ui.label(RichText::new("Synology Drive sync").size(12.0).color(p.text2));
+        ui.add_space(18.0);
+        for (page, icon, name) in [
+            (Page::Tasks, "⟳", "Sync tasks"),
+            (Page::Activity, "☰", "Activity"),
+            (Page::Official, "🩺", "Official client"),
+            (Page::Account, "👤", "Account"),
+        ] {
+            let sel = self.page == page;
+            let text =
+                RichText::new(format!("{icon}  {name}"))
+                    .size(14.0)
+                    .color(if sel { Color32::WHITE } else { p.text });
+            let b = egui::Button::new(text)
+                .fill(if sel { p.accent } else { Color32::TRANSPARENT })
+                .stroke(Stroke::NONE)
+                .min_size(egui::vec2(170.0, 32.0));
+            if ui.add(b).clicked() {
+                self.page = page;
+            }
+        }
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Unofficial; not affiliated with Synology")
+                    .size(10.5)
+                    .color(p.text2),
+            );
+            ui.label(
+                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .size(10.5)
+                    .color(p.text2),
+            );
+            let account = self.snap.lock().unwrap().account.clone();
+            ui.label(
+                RichText::new(account.unwrap_or_else(|| "not logged in".into()))
+                    .size(11.5)
+                    .color(p.text2),
+            );
+        });
+    }
+
+    fn tasks_page(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let ctx = ui.ctx().clone();
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("Sync tasks").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(primary("+ New sync task")).clicked() {
+                    self.add = Some(AddForm {
+                        local: format!("{}/SynologyDriveTest/", std::env::var("HOME").unwrap_or_default()),
+                        remote: "/mydrive/sdrive-test".into(),
+                        conflict: Conflict::KeepBoth,
+                        merge_existing: false,
+                        outside_test_root: false,
+                        result: Arc::new(Mutex::new(None)),
+                        running: false,
+                    });
+                }
+            });
+        });
+        ui.add_space(6.0);
+        let snap = self.snap.lock().unwrap().clone();
+        if snap.account.is_none() {
+            card_frame(ui).show(ui, |ui| {
+                ui.label(RichText::new("Log in first").strong());
+                ui.label("Background syncs use sdrive's own session. Open Account to log in with your DSM user.");
+                if ui.button("Go to Account").clicked() {
+                    self.page = Page::Account;
+                }
+            });
+            ui.add_space(8.0);
+        }
+        if snap.tasks.is_empty() {
+            card_frame(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width() - 2.0);
+                ui.label(RichText::new("No sync tasks yet").strong().size(15.0));
+                ui.label(
+                    "A sync task keeps a folder on this Mac and a folder on your NAS identical, in the background.",
+                );
+            });
+            return;
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for t in &snap.tasks {
+                let Some(spec) = &t.spec else { continue };
+                let (badge, color) = if spec.paused {
+                    ("Paused", p.gray)
+                } else if !t.last_error.is_empty() {
+                    ("Problem", p.red)
+                } else if !t.running {
+                    ("Not running", p.orange)
+                } else if t.last_check.is_some_and(|c| now().saturating_sub(c) < 180) {
+                    ("Up to date", p.green)
+                } else {
+                    ("Starting…", p.orange)
+                };
+                card_frame(ui).show(ui, |ui| {
+                    ui.set_width(ui.available_width() - 2.0);
+                    ui.horizontal(|ui| {
+                        let name = spec
+                            .local
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        ui.label(RichText::new(name).size(16.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::Frame::new()
+                                .fill(color)
+                                .corner_radius(10)
+                                .inner_margin(egui::Margin::symmetric(9, 2))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new(badge).color(Color32::WHITE).size(12.0).strong());
+                                });
+                        });
+                    });
+                    egui::Grid::new(("grid", &spec.label))
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("This Mac").color(p.text2));
+                            ui.label(spec.local.display().to_string());
+                            ui.end_row();
+                            ui.label(RichText::new("NAS").color(p.text2));
+                            ui.label(&spec.remote);
+                            ui.end_row();
+                            ui.label(RichText::new("Last sync").color(p.text2));
+                            ui.label(format!("{}  ·  {}", ago(t.last_sync), short_result(&t.last_result)));
+                            ui.end_row();
+                            ui.label(RichText::new("Checked").color(p.text2));
+                            ui.label(format!(
+                                "{}  ·  {} file(s) in sync{}",
+                                ago(t.last_check),
+                                t.files,
+                                t.pid.map(|x| format!("  ·  agent pid {x}")).unwrap_or_default()
+                            ));
+                            ui.end_row();
+                        });
+                    if !t.last_error.is_empty() {
+                        ui.label(RichText::new(&t.last_error).color(p.red));
+                    }
+                    let local = spec.local.display().to_string();
+                    ui.horizontal(|ui| {
+                        if !spec.paused && ui.button("⟳ Sync now").clicked() {
+                            self.act(&ctx, vec!["service".into(), "restart".into(), local.clone()]);
+                        }
+                        if spec.paused {
+                            if ui.button("▶ Resume").clicked() {
+                                self.act(&ctx, vec!["service".into(), "resume".into(), local.clone()]);
+                            }
+                        } else if ui.button("⏸ Pause").clicked() {
+                            self.act(&ctx, vec!["service".into(), "pause".into(), local.clone()]);
+                        }
+                        if ui.button("📂 Open folder").clicked() {
+                            let _ = Command::new("open").arg(&spec.local).spawn();
+                        }
+                        if ui.button("☰ Log").clicked() {
+                            self.activity_label = Some(spec.label.clone());
+                            self.activity_at = None;
+                            self.page = Page::Activity;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(RichText::new("Remove").color(p.red)).clicked() {
+                                self.confirm_remove = Some(spec.clone());
+                            }
+                        });
+                    });
+                    if !t.loaded && !spec.paused {
+                        ui.label(
+                            RichText::new(
+                                "The background agent is not loaded; try Pause then Resume, or reinstall the task.",
+                            )
+                            .color(p.orange),
+                        );
+                    }
+                });
+                ui.add_space(8.0);
+            }
+        });
+    }
+
+    fn activity_page(&mut self, ui: &mut egui::Ui) {
+        let snap = self.snap.lock().unwrap().clone();
+        ui.heading(RichText::new("Activity").strong());
+        if snap.tasks.is_empty() {
+            ui.label("No sync tasks.");
+            return;
+        }
+        if self.activity_label.is_none() {
+            self.activity_label = snap
+                .tasks
+                .first()
+                .and_then(|t| t.spec.as_ref())
+                .map(|s| s.label.clone());
+        }
+        let current = self.activity_label.clone().unwrap_or_default();
+        let name_of = |label: &str| {
+            snap.tasks
+                .iter()
+                .filter_map(|t| t.spec.as_ref())
+                .find(|s| s.label == label)
+                .map(|s| format!("{}  ↔  {}", s.local.display(), s.remote))
+                .unwrap_or_default()
+        };
+        egui::ComboBox::from_id_salt("activity_task")
+            .width(520.0)
+            .selected_text(name_of(&current))
+            .show_ui(ui, |ui| {
+                for s in snap.tasks.iter().filter_map(|t| t.spec.as_ref()) {
+                    if ui.selectable_label(s.label == current, name_of(&s.label)).clicked() {
+                        self.activity_label = Some(s.label.clone());
+                        self.activity_at = None;
+                    }
+                }
+            });
+        if self.activity_at.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.activity_text = service::tail_log(&current, 300).unwrap_or_else(|e| format!("{e:#}"));
+            self.activity_at = Some(Instant::now());
+        }
+        ui.add_space(6.0);
+        card_frame(ui).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(&self.activity_text).monospace().size(12.0)).wrap());
+                });
+        });
+    }
+
+    fn official_page(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let ctx = ui.ctx().clone();
+        ui.heading(RichText::new("Official Synology Drive Client").strong());
+        ui.label(
+            RichText::new(
+                "Compares what the official client has applied with the NAS's change journal, and checks whether macOS \
+             blocks its File Provider extension. Read-only: it reads a copy of the official client's database.",
+            )
+            .color(p.text2),
+        );
+        ui.add_space(6.0);
+        if self.official_running && self.official.lock().unwrap().is_some() {
+            self.official_running = false;
+        }
+        ui.horizontal(|ui| {
+            let label = if self.official_running {
+                "Checking… (about 5 s)"
+            } else {
+                "Check now"
+            };
+            if ui.add_enabled(!self.official_running, primary(label)).clicked() {
+                self.official_running = true;
+                spawn_cli(vec!["status".into()], None, self.official.clone(), ctx.clone());
+            }
+            if let Some(Ok(text)) = self.official.lock().unwrap().as_ref()
+                && ui
+                    .button("Copy report")
+                    .on_hover_text("Contains your NAS user and name: review before posting it anywhere.")
+                    .clicked()
+            {
+                ctx.copy_text(text.clone());
+                self.toast = Some(("Report copied".into(), false, Instant::now()));
+            }
+        });
+        ui.add_space(6.0);
+        let res = self.official.lock().unwrap().clone();
+        if let Some(r) = res {
+            let (text, bad) = match r {
+                Ok(t) => {
+                    let bad = t.contains("PROBLEM") || t.contains("NOT syncing") || t.contains("NOT up to date");
+                    (t, bad)
+                }
+                Err(e) => (e, true),
+            };
+            egui::Frame::new()
+                .fill(if bad { p.red } else { p.green })
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(if bad {
+                            "The official client is not fully in sync (details below)"
+                        } else {
+                            "The official client is up to date with the NAS"
+                        })
+                        .color(Color32::WHITE)
+                        .strong(),
+                    );
+                });
+            ui.add_space(6.0);
+            card_frame(ui).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).monospace().size(12.0)).wrap());
+                });
+            });
+        }
+    }
+
+    fn account_page(&mut self, ui: &mut egui::Ui) {
+        let p = pal(ui);
+        let ctx = ui.ctx().clone();
+        ui.heading(RichText::new("Account").strong());
+        let account = self.snap.lock().unwrap().account.clone();
+        card_frame(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width().min(560.0));
+            match &account {
+                Some(a) => {
+                    ui.label(RichText::new(format!("Logged in as {a}")).strong());
+                    ui.label(RichText::new("The session token is in your Keychain; your password is not stored.").color(p.text2));
+                    if ui.button("Log out").clicked() {
+                        self.act(&ctx, vec!["logout".into()]);
+                    }
+                }
+                None => {
+                    ui.label(RichText::new("Log in to your NAS").strong());
+                    ui.label(RichText::new("Your password is passed to sdrive once and never stored; only the session token is kept, in the Keychain.").color(p.text2));
+                }
+            }
+            ui.add_space(8.0);
+            let f = &mut self.login;
+            egui::Grid::new("login").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                ui.label("NAS address");
+                ui.add(egui::TextEdit::singleline(&mut f.host).desired_width(280.0));
+                ui.end_row();
+                ui.label("DSM user");
+                ui.add(egui::TextEdit::singleline(&mut f.user).desired_width(280.0));
+                ui.end_row();
+                ui.label("Password");
+                ui.add(egui::TextEdit::singleline(&mut f.password).password(true).desired_width(280.0));
+                ui.end_row();
+                ui.label("2-factor code");
+                ui.add(egui::TextEdit::singleline(&mut f.otp).hint_text("only if your account uses one").desired_width(280.0));
+                ui.end_row();
+            });
+            ui.checkbox(&mut f.trust_cert, "Trust this NAS's certificate (needed if the official client never connected to it)");
+            if f.running && let Some(r) = f.result.lock().unwrap().clone() {
+                f.running = false;
+                f.password.clear();
+                self.toast = Some(match r {
+                    Ok(_) => ("Logged in".into(), false, Instant::now()),
+                    Err(e) => (e, true, Instant::now()),
+                });
+            }
+            let label = if f.running { "Logging in…" } else if account.is_some() { "Log in again" } else { "Log in" };
+            if ui.add_enabled(!f.running && !f.password.is_empty(), primary(label)).clicked() {
+                let mut args = vec!["login".into(), "--host".into(), f.host.clone(), "--user".into(), f.user.clone(), "--password-stdin".into()];
+                if !f.otp.trim().is_empty() {
+                    args.extend(["--otp".into(), f.otp.trim().to_owned()]);
+                }
+                if f.trust_cert {
+                    args.push("--accept-cert".into());
+                }
+                f.running = true;
+                spawn_cli(args, Some(std::mem::take(&mut f.password)), f.result.clone(), ctx.clone());
+            }
+        });
+    }
+
+    fn add_dialog(&mut self, ctx: &egui::Context) {
+        let Some(f) = &mut self.add else { return };
+        let mut close = false;
+        let m = egui::Modal::new(egui::Id::unique("add_task"))
+            .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(20)).corner_radius(12))
+            .show(ctx, |ui| {
+                let p = pal(ui);
+                ui.set_width(560.0);
+                ui.heading("New sync task");
+                ui.label(RichText::new("Keeps a folder on this Mac and a folder on your NAS identical, in the background.").color(p.text2));
+                ui.add_space(8.0);
+                egui::Grid::new("add_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.label("Folder on this Mac");
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut f.local).desired_width(330.0));
+                        if ui.button("Choose…").clicked()
+                            && let Some(d) = rfd::FileDialog::new().set_title("Folder to sync").pick_folder()
+                        {
+                            f.local = d.display().to_string();
+                        }
+                    });
+                    ui.end_row();
+                    ui.label("Folder on the NAS");
+                    ui.add(egui::TextEdit::singleline(&mut f.remote).hint_text("/mydrive/… or /team-folders/<name>/…").desired_width(330.0));
+                    ui.end_row();
+                    ui.label("If both sides change a file");
+                    egui::ComboBox::from_id_salt("conflict").width(330.0).selected_text(f.conflict.label()).show_ui(ui, |ui| {
+                        for c in [Conflict::KeepBoth, Conflict::Newer, Conflict::Server, Conflict::Local] {
+                            ui.selectable_value(&mut f.conflict, c, c.label());
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.checkbox(&mut f.merge_existing, "The Mac folder already contains files (merge them; the first sync never deletes)");
+                ui.checkbox(&mut f.outside_test_root, "Allow a folder outside ~/SynologyDriveTest");
+                ui.label(RichText::new(
+                    "sdrive only writes inside the NAS folder you choose here. Deletions go to the Mac's .trash folder or the \
+                     Drive recycle bin, and a run that would delete more than 20 items is refused.",
+                ).size(11.5).color(p.text2));
+                ui.add_space(8.0);
+                if f.running && let Some(r) = f.result.lock().unwrap().clone() {
+                    f.running = false;
+                    if r.is_ok() {
+                        close = true;
+                    }
+                }
+                if let Some(Err(e)) = f.result.lock().unwrap().as_ref() {
+                    ui.label(RichText::new(e).color(p.red));
+                }
+                ui.horizontal(|ui| {
+                    let ok = !f.local.trim().is_empty() && f.remote.trim().starts_with('/') && !f.running;
+                    if ui.add_enabled(ok, primary(if f.running { "Checking and starting…" } else { "Create" })).clicked() {
+                        let remote = f.remote.trim().trim_end_matches('/').to_owned();
+                        let mut args = vec![
+                            "--write-root".into(),
+                            remote.clone(),
+                            "service".into(),
+                            "install".into(),
+                            f.local.trim().to_owned(),
+                            remote,
+                            "--conflict".into(),
+                            f.conflict.arg().into(),
+                        ];
+                        if f.merge_existing {
+                            args.push("--init-existing".into());
+                        }
+                        if f.outside_test_root {
+                            args.push("--allow-any-dest".into());
+                        }
+                        f.running = true;
+                        spawn_cli(args, None, f.result.clone(), ctx.clone());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close || (m.should_close() && !f.running) {
+            if f.result.lock().unwrap().as_ref().is_some_and(Result::is_ok) {
+                self.toast = Some(("Sync task created and started".into(), false, Instant::now()));
+            }
+            self.add = None;
+        }
+    }
+
+    fn remove_dialog(&mut self, ctx: &egui::Context) {
+        let Some(spec) = self.confirm_remove.clone() else {
+            return;
+        };
+        let mut close = false;
+        egui::Modal::new(egui::Id::unique("remove_task"))
+            .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(20)).corner_radius(12))
+            .show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.heading("Remove sync task?");
+                ui.label(format!(
+                    "The background sync between {} and {} stops. Files stay where they are, on this Mac and on the NAS.",
+                    spec.local.display(),
+                    spec.remote
+                ));
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("Remove").color(Color32::WHITE)).fill(LIGHT.red)).clicked() {
+                        self.act(ctx, vec!["service".into(), "uninstall".into(), spec.local.display().to_string()]);
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.confirm_remove = None;
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        ctx.request_repaint_after(Duration::from_secs(2));
+        if let Some(r) = self.action.lock().unwrap().take() {
+            self.toast = Some(match r {
+                Ok(t) => (t.lines().last().unwrap_or("Done").to_owned(), false, Instant::now()),
+                Err(e) => (e, true, Instant::now()),
+            });
+        }
+        let p = pal(ui);
+        egui::Panel::left("nav")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.chrome)
+                    .inner_margin(egui::Margin::symmetric(12, 6)),
+            )
+            .resizable(false)
+            .default_size(196.0)
+            .show(ui, |ui| self.sidebar(ui));
+        if let Some((msg, err, at)) = self.toast.clone() {
+            if at.elapsed() > Duration::from_secs(6) {
+                self.toast = None;
+            } else {
+                egui::Panel::bottom("toast")
+                    .frame(
+                        egui::Frame::new()
+                            .fill(if err { p.red } else { p.accent })
+                            .inner_margin(egui::Margin::symmetric(14, 8)),
+                    )
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(msg).color(Color32::WHITE));
+                    });
+            }
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.content).inner_margin(egui::Margin::same(20)))
+            .show(ui, |ui| match self.page {
+                Page::Tasks => self.tasks_page(ui),
+                Page::Activity => self.activity_page(ui),
+                Page::Official => self.official_page(ui),
+                Page::Account => self.account_page(ui),
+            });
+        self.add_dialog(&ctx);
+        self.remove_dialog(&ctx);
+    }
+}
+
+fn main() {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("sdrive")
+            .with_inner_size([980.0, 640.0])
+            .with_min_inner_size([760.0, 480.0]),
+        ..Default::default()
+    };
+    if let Err(e) = eframe::run_native("sdrive", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_result;
+
+    #[test]
+    fn results_are_shortened() {
+        assert_eq!(short_result(""), "-");
+        assert_eq!(
+            short_result(
+                "0 down, 0 up, 0 renamed, 0 folders created, 0 trashed locally, 0 removed on NAS, 0 conflict(s), 0 failed"
+            ),
+            "no changes"
+        );
+        assert_eq!(
+            short_result(
+                "1 down, 0 up, 2 renamed, 0 folders created, 0 trashed locally, 0 removed on NAS, 0 conflict(s), 0 failed"
+            ),
+            "1 down, 2 renamed"
+        );
+    }
+}

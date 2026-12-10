@@ -16,3 +16,6 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - name: desktop app (macOS)
+        if: runner.os == 'macOS'
+        run: cargo clippy --all-targets --features ui -- -D warnings

@@ -71,6 +71,9 @@ enum Cmd {
         /// Trust the certificate the NAS presents without asking (needed when not on a terminal).
         #[arg(long)]
         accept_cert: bool,
+        /// Read the password from the first line of stdin (for the UI and scripts).
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Forget this CLI's saved login (local only).
     Logout,
@@ -245,9 +248,21 @@ enum ServiceCmd {
         /// sdrive binary the agent runs (default: this one; a cargo target/ build is refused).
         #[arg(long)]
         binary: Option<std::path::PathBuf>,
+        /// The local folder may live outside ~/SynologyDriveTest (official sync folders stay forbidden).
+        #[arg(long)]
+        allow_any_dest: bool,
+        /// The local folder already holds files: merge them on the first sync (never deletes).
+        #[arg(long)]
+        init_existing: bool,
     },
     /// Show installed background syncs with their state and last result.
     List,
+    /// Stop a background sync until `resume` (also across logins).
+    Pause { local: std::path::PathBuf },
+    /// Start a paused background sync again.
+    Resume { local: std::path::PathBuf },
+    /// Restart a background sync now (it runs a full pass at once).
+    Restart { local: std::path::PathBuf },
     /// Show the last log lines of a background sync.
     Logs {
         local: std::path::PathBuf,
@@ -437,7 +452,16 @@ fn run(cli: &Cli) -> Result<i32> {
             user,
             otp,
             accept_cert,
-        } => login(cli, host.clone(), *port, user.clone(), otp.clone(), *accept_cert),
+            password_stdin,
+        } => login(
+            cli,
+            host.clone(),
+            *port,
+            user.clone(),
+            otp.clone(),
+            *accept_cert,
+            *password_stdin,
+        ),
         Cmd::Logout => {
             if let Some(p) = profile::Profile::load()? {
                 profile::delete_token(&p.account())?;
@@ -636,6 +660,7 @@ fn login(
     user: Option<String>,
     otp: Option<String>,
     accept: bool,
+    password_stdin: bool,
 ) -> Result<i32> {
     // Defaults and the known certificate pin come from the official client, if installed.
     let official = official::Snapshot::take().ok().and_then(|s| s.connection().ok());
@@ -687,7 +712,13 @@ fn login(
         bail!("unknown certificate {short}…; re-run on a terminal or pass --accept-cert");
     }
 
-    let password = rpassword::prompt_password(format!("Password for {user}@{host}: "))?;
+    let password = if password_stdin {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        line.trim_end_matches(['\r', '\n']).to_owned()
+    } else {
+        rpassword::prompt_password(format!("Password for {user}@{host}: "))?
+    };
     let token = client.login(&user, &password, otp.as_deref())?;
     drop(password);
     let p = profile::Profile {
@@ -1469,6 +1500,31 @@ impl SyncCtx {
     fn pass(&mut self, cli: &Cli, o: &SyncOpts) -> Result<PassResult> {
         use synology_drive_rs::sync;
         let (dest, remote) = (self.dest.clone(), self.remote.clone());
+        // One pass at a time per folder (the agent and a manual `sdrive sync` must not overlap).
+        let _lock = if dest.join(mirror::STATE_DIR).exists() {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(dest.join(mirror::STATE_DIR).join("lock"))?;
+            match f.try_lock() {
+                Ok(()) => Some(f),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    eprintln!(
+                        "another sdrive is syncing {} right now; skipping this pass",
+                        dest.display()
+                    );
+                    return Ok(PassResult {
+                        noop: true,
+                        deferred: false,
+                        failed: 0,
+                    });
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
         let head = self.client.journal_head(&remote)?;
         let now = mirror::unix_secs(std::time::SystemTime::now());
         let mut skipped = Vec::new();
@@ -1630,16 +1686,47 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
     }
     // Supervised loop for --watch and the background service: never exits on an error; it logs,
     // reconnects and backs off (up to 5 minutes), so a sleeping NAS or a network change heals.
-    let interval = Duration::from_secs(o.interval.max(3));
+    use synology_drive_rs::watch;
+    let poll = Duration::from_secs(o.interval.max(3));
     let mut ctx: Option<SyncCtx> = None;
-    let mut backoff = interval;
+    let mut backoff = poll;
     let mut busy = 0u32;
+    // Change notifications: FSEvents for the folder, long poll for the server. They only wake the
+    // loop; a cheap re-check still runs every 60 s (or --interval without notifications): changes
+    // made with this same session (e.g. `sdrive put`) do not wake the long poll.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let keep_tx = tx.clone(); // the channel stays open even if both watchers stop
+    let dest = absolute(local)?;
+    std::fs::create_dir_all(&dest).ok();
+    let local_watch = watch::watch_local(&dest, tx.clone())
+        .map_err(|e| eprintln!("[{}] no file-system events ({e:#}); polling", ts()))
+        .ok();
+    let remote_watch = (|| -> Result<_> {
+        let mut c = connect_for_writes(cli)?;
+        let view = c.view_id_of(&drive_path(remote))?;
+        Ok(watch::spawn_remote(c, drive_path(remote), view, tx.clone()))
+    })()
+    .map_err(|e| eprintln!("[{}] no server long poll ({e:#}); polling", ts()))
+    .ok();
+    let evented = local_watch.is_some() && remote_watch.is_some();
+    let interval = if evented {
+        poll.max(Duration::from_secs(60))
+    } else {
+        poll
+    };
     eprintln!(
-        "[{}] watching {} <-> {} every {}s",
+        "[{}] watching {} <-> {} ({})",
         ts(),
-        absolute(local)?.display(),
+        dest.display(),
         drive_path(remote),
-        interval.as_secs()
+        if evented {
+            format!(
+                "change notifications: FSEvents + server long poll; full re-check every {}s",
+                interval.as_secs()
+            )
+        } else {
+            format!("polling every {}s", interval.as_secs())
+        }
     );
     loop {
         let res = (|| -> Result<PassResult> {
@@ -1673,7 +1760,11 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
                 w
             }
         };
-        std::thread::sleep(wait);
+        let woke = watch::wait(&rx, wait, Duration::from_millis(1500));
+        if !woke.is_empty() && cli.trace {
+            eprintln!("[{}] woke up: {woke:?}", ts());
+        }
+        let _ = &keep_tx;
     }
 }
 
@@ -1691,6 +1782,8 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
             conflict,
             max_deletes,
             binary,
+            allow_any_dest,
+            init_existing,
         } => {
             let local = absolute(local)?;
             let remote = drive_path(remote);
@@ -1713,8 +1806,8 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
                 watch: false,
                 interval: *interval,
                 settle: 3,
-                allow_any_dest: false,
-                init_existing: false,
+                allow_any_dest: *allow_any_dest,
+                init_existing: *init_existing,
             };
             SyncCtx::prepare(cli, &local, &remote, &opts).context("the pair is not ready for a background sync")?;
             // On macOS the agent runs from an app wrapper so it can get the Local Network permission.
@@ -1734,6 +1827,9 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
                 max_deletes: *max_deletes,
                 write_roots: cli.write_roots.iter().map(|r| drive_path(r)).collect(),
                 binary,
+                allow_any_dest: *allow_any_dest,
+                init_existing: *init_existing,
+                paused: false,
             };
             let path = service::install(&spec)?;
             if cfg!(target_os = "macos") {
@@ -1771,7 +1867,7 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
                 let when = |k: &str| meta(k).and_then(|v| v.parse::<u64>().ok()).map(fmt::utc);
                 rows.push(json!({
                     "label": spec.label, "local": spec.local, "remote": spec.remote,
-                    "running": st.running, "loaded": st.loaded, "pid": st.pid, "last_exit": st.last_exit,
+                    "running": st.running, "loaded": st.loaded, "pid": st.pid, "last_exit": st.last_exit, "paused": spec.paused,
                     "last_check": when("last_check"), "last_sync": when("last_sync"),
                     "last_result": meta("last_result"), "last_error": meta("last_error"),
                 }));
@@ -1786,7 +1882,8 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
             let mut bad = false;
             for r in &rows {
                 let running = r["running"].as_bool().unwrap_or(false);
-                bad |= !running || r["last_error"].is_string();
+                let paused = r["paused"].as_bool().unwrap_or(false);
+                bad |= (!running && !paused) || r["last_error"].is_string();
                 println!(
                     "{} <-> {}",
                     r["local"].as_str().unwrap_or(""),
@@ -1794,7 +1891,9 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
                 );
                 println!(
                     "  agent       {}{}",
-                    if running {
+                    if paused {
+                        "paused"
+                    } else if running {
                         "running"
                     } else if r["loaded"].as_bool().unwrap_or(false) {
                         "loaded, NOT running"
@@ -1814,6 +1913,29 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
                 }
             }
             Ok(if bad { EXIT_PENDING } else { EXIT_OK })
+        }
+        ServiceCmd::Pause { local } | ServiceCmd::Resume { local } | ServiceCmd::Restart { local } => {
+            let local = absolute(local)?;
+            let label = service::label_for(&local);
+            if !service::registry()?.contains_key(&label) {
+                bail!("no background sync installed for {}", local.display());
+            }
+            let what = match cmd {
+                ServiceCmd::Pause { .. } => {
+                    service::pause(&label)?;
+                    "paused"
+                }
+                ServiceCmd::Resume { .. } => {
+                    service::resume(&label)?;
+                    "resumed"
+                }
+                _ => {
+                    service::restart(&label)?;
+                    "restarted (syncing now)"
+                }
+            };
+            eprintln!("{what}: {}", local.display());
+            Ok(EXIT_OK)
         }
         ServiceCmd::Logs { local, lines } => {
             let label = service::label_for(&absolute(local)?);
