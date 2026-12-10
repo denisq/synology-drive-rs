@@ -37,6 +37,10 @@ pub const READ_ONLY_ACTIONS: &[&str] = &[
     "resume_download",
 ];
 
+/// Actions that change the NAS. Only sent through `Client::write`/`upload`, which require every
+/// path to be inside an explicitly allowed root (see `allow_writes_under`).
+pub const WRITE_ACTIONS: &[&str] = &["upload", "rename", "remove"];
+
 /// Allowed only on this CLI's own session, so it never competes with the official client's poller.
 pub const OWN_SESSION_ONLY: &[&str] = &["long_poll"];
 
@@ -65,6 +69,8 @@ pub struct Client {
     pub own_session: bool,
     /// Last `profile_digest` from `long_poll`; without it the server answers at once.
     profile_digest: Option<String>,
+    /// Drive paths under which writes are allowed. Empty = no writes at all (the default).
+    write_roots: Vec<String>,
     pub server: Option<PObject>,
 }
 
@@ -80,6 +86,7 @@ impl Client {
             restore_id: String::new(),
             own_session: false,
             profile_digest: None,
+            write_roots: Vec::new(),
             server: None,
         })
     }
@@ -189,6 +196,116 @@ impl Client {
         let r = self.ch.request_sink(Self::cmd_for(action), &req, Some(sink))?;
         crate::channel::check_error(&r).with_context(|| format!("action '{action}' failed"))?;
         Ok(r)
+    }
+
+    // -- writes (phase 3) ----------------------------------------------------------------------
+
+    /// Allow write actions only for paths equal to or below these Drive paths.
+    pub fn allow_writes_under(&mut self, roots: Vec<String>) {
+        self.write_roots = roots.into_iter().map(|r| r.trim_end_matches('/').to_owned()).collect();
+    }
+
+    /// Refuse any write whose path is not inside an allowed root (or that could escape one).
+    pub fn check_write_path(&self, path: &str) -> Result<()> {
+        write_path_allowed(&self.write_roots, path)
+    }
+
+    fn write(&mut self, action: &str, paths: &[&str], fields: PObject) -> Result<PObject> {
+        if !WRITE_ACTIONS.contains(&action) {
+            bail!("unknown write action {action}");
+        }
+        for p in paths {
+            self.check_write_path(p)?;
+        }
+        let req = self.envelope(action, fields);
+        self.ch
+            .request(scmd::REQUEST, &req)
+            .with_context(|| format!("{action} {} failed", paths.join(" -> ")))
+    }
+
+    /// Create a folder (`upload` with `is_dir`). Existing folders are not an error on the server.
+    pub fn mkdir(&mut self, path: &str) -> Result<PObject> {
+        self.write(
+            "upload",
+            &[path],
+            pmap! {
+                "path" => path, "is_dir" => true, "file_type" => "dir",
+                "sync_id" => 0u64, "max_id" => 0u64, "conflict_policy" => "compare_mtime",
+            },
+        )
+    }
+
+    /// Upload a local file to `path`. `base_sync_id` is the version this upload replaces
+    /// (0 for a new file); the server uses it to detect that someone else changed the file.
+    pub fn upload(
+        &mut self,
+        path: &str,
+        local: &std::path::Path,
+        base_sync_id: u64,
+        conflict_policy: &str,
+    ) -> Result<PObject> {
+        self.check_write_path(path)?;
+        let meta = std::fs::metadata(local).with_context(|| format!("cannot read {}", local.display()))?;
+        if !meta.is_file() {
+            bail!("{} is not a regular file", local.display());
+        }
+        let hash = crate::mirror::md4_file(local)?;
+        let size = meta.len();
+        let mtime = meta.modified().map(crate::mirror::unix_secs).unwrap_or(0);
+        let header = self.envelope(
+            "upload",
+            pmap! {
+                "path" => path, "is_dir" => false, "file_type" => "file",
+                "sync_id" => base_sync_id, "max_id" => base_sync_id, "conflict_policy" => conflict_policy,
+                "mtime" => pmap! { "mtime" => mtime },
+                "file" => pmap! {
+                    "size" => size, "real_size" => size, "hash" => hash.as_str(),
+                    "refer" => false, "is_delta" => false,
+                },
+            },
+        );
+        let body = pmap! { "file" => pmap! { "data" => PObject::Binary { len: size } } };
+        let mut f = std::fs::File::open(local)?;
+        let r = self.ch.request_with_body(scmd::REQUEST, &header, &body, &mut f)?;
+        crate::channel::check_error(&r).with_context(|| format!("upload {path} failed"))?;
+        Ok(r)
+    }
+
+    /// `rename`/`remove` want `view_id` + a view-relative path (Drive paths give 0x7000 "View 0").
+    fn view_form(&mut self, drive_path: &str) -> Result<(u64, String)> {
+        let view = self.view_id_of(drive_path)?;
+        let rel = crate::mirror::view_relative(drive_path);
+        Ok((view, if rel.is_empty() { "/".to_owned() } else { rel }))
+    }
+
+    /// Rename or move `src` to `dst` (both Drive paths, same view). `sync_id` is the version we
+    /// last saw.
+    pub fn rename(&mut self, src: &str, dst: &str, sync_id: u64, max_id: u64) -> Result<PObject> {
+        self.check_write_path(src)?;
+        self.check_write_path(dst)?;
+        let (v1, s) = self.view_form(src)?;
+        let (v2, d) = self.view_form(dst)?;
+        if v1 != v2 {
+            bail!("moving between My Drive and team folders is not supported");
+        }
+        self.write(
+            "rename",
+            &[src, dst],
+            pmap! { "view_id" => v1, "src_path" => s, "dst_path" => d, "sync_id" => sync_id, "max_id" => max_id },
+        )
+    }
+
+    /// Delete (to the Drive recycle bin). `sync_id`/`max_id` are the node's own version and the
+    /// newest version inside it (folders), as last seen; the server refuses with 0xa002
+    /// "Object has been modified" when either moved on.
+    pub fn remove(&mut self, path: &str, sync_id: u64, max_id: u64) -> Result<PObject> {
+        self.check_write_path(path)?;
+        let (v, rel) = self.view_form(path)?;
+        self.write(
+            "remove",
+            &[path],
+            pmap! { "view_id" => v, "path" => rel, "sync_id" => sync_id, "max_id" => max_id },
+        )
     }
 
     // -- typed helpers -----------------------------------------------------------------------
@@ -392,6 +509,25 @@ impl Client {
             truncated,
         })
     }
+}
+
+/// The write guard: `path` must be a clean absolute Drive path equal to or below one of `roots`.
+pub fn write_path_allowed(roots: &[String], path: &str) -> Result<()> {
+    if path.split('/').any(|seg| seg == ".." || seg == ".") || path.contains("//") || !path.starts_with('/') {
+        bail!("refusing to write to {path:?}: not a clean absolute Drive path");
+    }
+    let p = path.trim_end_matches('/');
+    if roots.iter().any(|r| p == r || p.starts_with(&format!("{r}/"))) {
+        return Ok(());
+    }
+    bail!(
+        "refusing to write to {path:?}: writes are only allowed under {}",
+        if roots.is_empty() {
+            "nothing (read-only)".to_owned()
+        } else {
+            roots.join(", ")
+        }
+    )
 }
 
 /// Every request: `@proto` header, `_action`, `_agent`, `session` (when logged in), then fields.
@@ -647,6 +783,31 @@ mod tests {
         let n = Node::from(&pmap! { "name" => "b", "type" => "file", "size" => 7u64, "removed" => true });
         assert_eq!(n.size, 7);
         assert!(n.removed);
+    }
+
+    #[test]
+    fn write_guard() {
+        let roots = vec!["/mydrive/sdrive-test".to_string()];
+        let ok = |p: &str| write_path_allowed(&roots, p).is_ok();
+        assert!(ok("/mydrive/sdrive-test"));
+        assert!(ok("/mydrive/sdrive-test/"));
+        assert!(ok("/mydrive/sdrive-test/a/b.txt"));
+        assert!(!ok("/mydrive/sdrive-testx/a"));
+        assert!(!ok("/mydrive/sdrive-test/../Books"));
+        assert!(!ok("/mydrive/sdrive-test/./a"));
+        assert!(!ok("/mydrive/sdrive-test//a"));
+        assert!(!ok("/mydrive/Books/a"));
+        assert!(!ok("mydrive/sdrive-test/a"));
+        assert!(
+            write_path_allowed(&[], "/mydrive/sdrive-test/a").is_err(),
+            "no roots = read-only"
+        );
+        for a in WRITE_ACTIONS {
+            assert!(
+                Client::check_allowed(a).is_err(),
+                "{a} must not be reachable through call/raw"
+            );
+        }
     }
 
     #[test]

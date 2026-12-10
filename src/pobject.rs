@@ -266,6 +266,45 @@ fn encode_str(s: &str, out: &mut Vec<u8>) -> Result<(), CodecError> {
     Ok(())
 }
 
+/// Encode `obj` to `w`; a `Binary { len }` value is sent as tag 0x30 + u64 length followed by
+/// exactly `len` bytes read from `content` (used for uploads: the file is streamed, not loaded).
+pub fn encode_streaming(obj: &PObject, w: &mut dyn Write, content: &mut dyn Read) -> Result<(), CodecError> {
+    match obj {
+        PObject::Binary { len } => {
+            w.write_all(&[TAG_BINARY])?;
+            w.write_all(&len.to_be_bytes())?;
+            let copied = io::copy(&mut content.take(*len), w)?;
+            if copied != *len {
+                return Err(fmt_err(format!("file content ended after {copied} of {len} bytes")));
+            }
+        }
+        PObject::Array(items) => {
+            w.write_all(&[TAG_ARRAY])?;
+            for it in items {
+                encode_streaming(it, w, content)?;
+            }
+            w.write_all(&[TAG_END])?;
+        }
+        PObject::Map(m) => {
+            w.write_all(&[TAG_MAP])?;
+            for (k, v) in m {
+                let mut key = Vec::new();
+                encode_str(k.strip_prefix('_').unwrap_or(k), &mut key)?;
+                w.write_all(&key)?;
+                encode_streaming(v, w, content)?;
+            }
+            w.write_all(&[TAG_END])?;
+        }
+        PObject::BinaryEx { .. } => return Err(fmt_err("binary_ex cannot be sent")),
+        other => {
+            let mut b = Vec::new();
+            encode(other, &mut b)?;
+            w.write_all(&b)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn to_bytes(obj: &PObject) -> Result<Vec<u8>, CodecError> {
     let mut v = Vec::new();
     encode(obj, &mut v)?;
@@ -567,6 +606,20 @@ mod tests {
         let mut w = vec![TAG_ARRAY; 300];
         w.extend(vec![TAG_END; 300]);
         assert!(from_bytes(&w).is_err());
+    }
+
+    #[test]
+    fn streaming_encoder_sends_file_content() {
+        let obj = crate::pmap! { "file" => crate::pmap! { "data" => PObject::Binary { len: 5 }, "size" => 5u64 } };
+        let mut out = Vec::new();
+        encode_streaming(&obj, &mut out, &mut &b"hello world"[..]).unwrap();
+        let mut sink = Vec::new();
+        let back = decode(&mut out.as_slice(), Some(&mut sink)).unwrap();
+        assert_eq!(sink, b"hello");
+        assert_eq!(back.path("file.data"), Some(&PObject::Binary { len: 5 }));
+        assert_eq!(back.path("file.size").and_then(PObject::as_u64), Some(5));
+        // too little content is an error, not a short frame
+        assert!(encode_streaming(&obj, &mut Vec::new(), &mut &b"hi"[..]).is_err());
     }
 
     #[test]

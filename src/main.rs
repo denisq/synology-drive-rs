@@ -38,6 +38,10 @@ struct Cli {
     /// database), or own-then-official.
     #[arg(long, global = true, value_enum, default_value_t = AuthSource::Auto)]
     auth: AuthSource,
+    /// Drive folder(s) where write commands may change things (repeatable). Writes anywhere else
+    /// are refused before anything is sent.
+    #[arg(long = "write-root", global = true, default_value = "/mydrive/sdrive-test")]
+    write_roots: Vec<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -139,6 +143,36 @@ enum Cmd {
         /// Testing: rewind the saved cursor to this sync id before applying the journal.
         #[arg(long, hide = true)]
         from_cursor: Option<u64>,
+    },
+    /// Create a folder on the NAS (only under --write-root; needs `sdrive login`).
+    Mkdir { path: String },
+    /// Upload a local file to the NAS (only under --write-root; needs `sdrive login`).
+    Put {
+        local: std::path::PathBuf,
+        /// Destination Drive path (a file path, or an existing folder to put it in).
+        remote: String,
+        /// Overwrite even if the server copy changed since you last looked (default: refuse).
+        #[arg(long)]
+        force: bool,
+        /// Testing: claim this server version as the base (to test conflict detection).
+        #[arg(long, hide = true)]
+        base_sync_id: Option<u64>,
+        /// Testing: server conflict policy (compare_mtime or rename).
+        #[arg(long, hide = true, default_value = "compare_mtime")]
+        policy: String,
+    },
+    /// Rename or move on the NAS (only under --write-root; needs `sdrive login`).
+    Mv {
+        src: String,
+        dst: String,
+        #[arg(long, hide = true)]
+        base_sync_id: Option<u64>,
+    },
+    /// Delete on the NAS, to the Drive recycle bin (only under --write-root; needs `sdrive login`).
+    Rm {
+        path: String,
+        #[arg(long, hide = true)]
+        base_sync_id: Option<u64>,
     },
     /// Check a mirror: recompute every local file's MD4 and compare with the server's file_hash.
     Verify {
@@ -243,9 +277,13 @@ struct Session {
 }
 
 fn connect(cli: &Cli) -> Result<Session> {
+    connect_as(cli, cli.auth)
+}
+
+fn connect_as(cli: &Cli, auth: AuthSource) -> Result<Session> {
     let timeout = Duration::from_secs(30);
     let own = profile::Profile::load()?;
-    if cli.auth != AuthSource::Official {
+    if auth != AuthSource::Official {
         if let Some(p) = &own
             && let Some(token) = profile::load_token(&p.account())?
         {
@@ -262,7 +300,7 @@ fn connect(cli: &Cli) -> Result<Session> {
             client.own_session = true;
             return Ok(Session { client, source: "own" });
         }
-        if cli.auth == AuthSource::Own {
+        if auth == AuthSource::Own {
             bail!("no saved login; run `sdrive login`");
         }
     }
@@ -280,7 +318,7 @@ fn connect(cli: &Cli) -> Result<Session> {
     } else {
         c.server_ip.clone()
     };
-    if !cli.json && cli.auth == AuthSource::Auto {
+    if !cli.json && auth == AuthSource::Auto {
         eprintln!(
             "note: using the official client's session for {}@{} (read-only)",
             c.username, c.server_name
@@ -299,6 +337,26 @@ fn connect(cli: &Cli) -> Result<Session> {
         client,
         source: "official",
     })
+}
+
+/// Writes only ever use this CLI's own session (never the official client's), with the guard set.
+fn connect_for_writes(cli: &Cli) -> Result<Client> {
+    if cli.auth == AuthSource::Official {
+        bail!("write commands never use the official client's session; run `sdrive login`");
+    }
+    let mut s = connect_as(cli, AuthSource::Own)?;
+    s.client
+        .allow_writes_under(cli.write_roots.iter().map(|r| drive_path(r)).collect());
+    Ok(s.client)
+}
+
+fn say(cli: &Cli, text: &str, reply: &PObject) -> Result<i32> {
+    if cli.json {
+        print_json(&channel::redact(reply).to_json())?;
+    } else {
+        eprintln!("{text}");
+    }
+    Ok(EXIT_OK)
 }
 
 fn print_json(v: &serde_json::Value) -> Result<()> {
@@ -389,6 +447,67 @@ fn run(cli: &Cli) -> Result<i32> {
             },
         ),
         Cmd::Verify { local } => verify(cli, local),
+        Cmd::Mkdir { path } => {
+            let mut c = connect_for_writes(cli)?;
+            let p = drive_path(path);
+            let r = c.mkdir(&p)?;
+            say(cli, &format!("created {p}"), &r)
+        }
+        Cmd::Put {
+            local,
+            remote,
+            force,
+            base_sync_id,
+            policy,
+        } => {
+            let mut c = connect_for_writes(cli)?;
+            let mut dest = drive_path(remote);
+            let existing = c.stat(&dest).ok();
+            if existing.as_ref().is_some_and(|n| client::Node::from(n).is_dir()) {
+                let name = local
+                    .file_name()
+                    .context("local path has no file name")?
+                    .to_string_lossy();
+                dest = format!("{}/{name}", dest.trim_end_matches('/'));
+            }
+            let current = c.stat(&dest).ok().map(|n| n.u64_or("sync_id", 0)).unwrap_or(0);
+            let base = base_sync_id.unwrap_or(current);
+            if current != 0 && !force && base_sync_id.is_none() {
+                bail!("{dest} already exists on the NAS (sync id {base}); pass --force to replace it");
+            }
+            let r = c.upload(&dest, local, base, policy)?;
+            say(
+                cli,
+                &format!(
+                    "uploaded {} -> {dest} (sync id {})",
+                    local.display(),
+                    r.u64_or("sync_id", 0)
+                ),
+                &r,
+            )
+        }
+        Cmd::Mv { src, dst, base_sync_id } => {
+            let mut c = connect_for_writes(cli)?;
+            let (src, dst) = (drive_path(src), drive_path(dst));
+            let n = c.stat(&src)?;
+            let (sid, mid) = match base_sync_id {
+                Some(b) => (*b, *b),
+                None => (n.u64_or("sync_id", 0), n.u64_or("max_id", 0)),
+            };
+            let r = c.rename(&src, &dst, sid, mid)?;
+            say(cli, &format!("moved {src} -> {dst}"), &r)
+        }
+        Cmd::Rm { path, base_sync_id } => {
+            let mut c = connect_for_writes(cli)?;
+            let p = drive_path(path);
+            let n = c.stat(&p)?;
+            let (sid, mid) = match base_sync_id {
+                Some(b) => (*b, *b),
+                None => (n.u64_or("sync_id", 0), n.u64_or("max_id", 0)),
+            };
+            let r = c.remove(&p, sid, mid)?;
+            say(cli, &format!("removed {p} (to the Drive recycle bin)"), &r)
+        }
         Cmd::Raw {
             action,
             fields,

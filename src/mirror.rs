@@ -550,6 +550,13 @@ impl<W: Write> Write for Md4Writer<W> {
     }
 }
 
+/// MD4 of a file's content, streamed (the server's `file_hash`).
+pub fn md4_file(path: &Path) -> Result<String> {
+    let mut w = Md4Writer::new(io::sink());
+    io::copy(&mut fs::File::open(path)?, &mut w)?;
+    Ok(w.finish().1)
+}
+
 pub fn md4_hex(data: &[u8]) -> String {
     Md4::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }

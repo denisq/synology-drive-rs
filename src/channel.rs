@@ -160,6 +160,47 @@ impl Channel {
     }
 }
 
+impl Channel {
+    /// Two-frame request used for uploads: the header `PObject` (with `@proto.body-continue = 1`),
+    /// then a body `PObject` (`@proto.type = "body"`) whose `Binary` values are streamed from
+    /// `content`. Mirrors `ProtocolClient::SendRequestToChannel` in the official daemon.
+    pub fn request_with_body(
+        &mut self,
+        cmd: u8,
+        header: &PObject,
+        body: &PObject,
+        content: &mut dyn Read,
+    ) -> Result<PObject> {
+        let mut header = header.clone();
+        if let Some(PObject::Map(p)) = match &mut header {
+            PObject::Map(m) => m.get_mut("@proto"),
+            _ => None,
+        } {
+            p.insert("body-continue".into(), PObject::from(true));
+        }
+        let mut body = body.clone();
+        body.insert("@proto", crate::pmap! { "type" => "body", "body-continue" => false });
+        if self.trace {
+            eprintln!(">> cmd={cmd:#04x} {}", redact(&header).to_json());
+            eprintln!(">> body {}", body.to_json());
+        }
+        let bytes = frame(cmd, &header)?;
+        {
+            let w = self.io.get_mut();
+            w.write_all(&bytes)?;
+            let mut bw = std::io::BufWriter::with_capacity(256 * 1024, &mut *w);
+            pobject::encode_streaming(&body, &mut bw, content)?;
+            bw.flush()?;
+        }
+        self.io.get_mut().flush()?;
+        let resp = recv_merged(&mut self.io, self.trace, &mut None)?;
+        if self.trace {
+            eprintln!("<< {}", redact(&resp).to_json());
+        }
+        Ok(resp)
+    }
+}
+
 fn recv_one<R: Read>(r: &mut R, trace: bool, sink: &mut Option<&mut dyn Write>) -> Result<PObject> {
     loop {
         // File content goes to `sink` when given, otherwise it is read and discarded.
