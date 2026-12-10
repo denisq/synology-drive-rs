@@ -1,0 +1,433 @@
+//! Background service: one agent per sync pair that runs `sdrive sync LOCAL REMOTE --watch`.
+//!
+//! macOS: a launchd user agent in `~/Library/LaunchAgents/<label>.plist`, logs in
+//! `~/Library/Logs/sdrive/<label>.log`, started with `launchctl bootstrap gui/<uid>`.
+//! Linux: a systemd user unit in `~/.config/systemd/user/<label>.service` (logs in the journal).
+//! A small registry (`~/.config/synology-drive-rs/services.json`) remembers what was installed.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+pub const LABEL_PREFIX: &str = "io.github.denisq.sdrive.";
+/// Bundle id of the small app wrapper the macOS agent runs from (Local Network permission).
+pub const BUNDLE_ID: &str = "io.github.denisq.sdrive";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServiceSpec {
+    pub label: String,
+    pub local: PathBuf,
+    pub remote: String,
+    pub interval: u64,
+    pub conflict: String,
+    pub max_deletes: usize,
+    pub write_roots: Vec<String>,
+    pub binary: PathBuf,
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+}
+
+/// Stable, readable label: prefix + folder name + 8 hex chars of the full path.
+pub fn label_for(local: &Path) -> String {
+    let name: String = local
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let h = crate::mirror::md4_hex(local.to_string_lossy().as_bytes());
+    format!(
+        "{LABEL_PREFIX}{}-{}",
+        if name.is_empty() { "root" } else { &name },
+        &h[..8]
+    )
+}
+
+pub fn args(spec: &ServiceSpec) -> Vec<String> {
+    let mut a = vec!["--auth".into(), "own".into()];
+    for r in &spec.write_roots {
+        a.push("--write-root".into());
+        a.push(r.clone());
+    }
+    a.extend([
+        "sync".into(),
+        spec.local.to_string_lossy().into_owned(),
+        spec.remote.clone(),
+        "--watch".into(),
+        "--interval".into(),
+        spec.interval.to_string(),
+        "--conflict".into(),
+        spec.conflict.clone(),
+        "--max-deletes".into(),
+        spec.max_deletes.to_string(),
+    ]);
+    a
+}
+
+fn xml(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+pub fn log_path(label: &str) -> PathBuf {
+    home().join("Library/Logs/sdrive").join(format!("{label}.log"))
+}
+
+fn plist_path(label: &str) -> PathBuf {
+    home().join("Library/LaunchAgents").join(format!("{label}.plist"))
+}
+
+fn unit_path(label: &str) -> PathBuf {
+    home().join(".config/systemd/user").join(format!("{label}.service"))
+}
+
+/// macOS asks for (and lists) the Local Network permission per app. A bare binary started by
+/// launchd has no app identity, so it is silently refused ("No route to host"). Wrap the binary
+/// in `~/Applications/sdrive.app` with a bundle id and an `NSLocalNetworkUsageDescription`,
+/// ad-hoc sign it, and return the executable inside.
+pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
+    let app = home().join("Applications/sdrive.app");
+    let macos = app.join("Contents/MacOS");
+    std::fs::create_dir_all(&macos)?;
+    let exe = macos.join("sdrive");
+    if exe != binary {
+        // Copy to a temporary name first: the running agent may still use the old file.
+        let tmp = macos.join("sdrive.new");
+        std::fs::copy(binary, &tmp).with_context(|| format!("cannot copy {}", binary.display()))?;
+        std::fs::rename(&tmp, &exe)?;
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    std::fs::write(
+        app.join("Contents/Info.plist"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
+  <key>CFBundleName</key><string>sdrive</string>
+  <key>CFBundleDisplayName</key><string>sdrive (Synology Drive sync)</string>
+  <key>CFBundleExecutable</key><string>sdrive</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{version}</string>
+  <key>LSUIElement</key><true/>
+  <key>LSBackgroundOnly</key><true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>sdrive syncs your folders with your Synology NAS over the local network.</string>
+</dict>
+</plist>
+"#
+        ),
+    )?;
+    run(
+        "codesign",
+        &[
+            "--force",
+            "--sign",
+            "-",
+            "--identifier",
+            BUNDLE_ID,
+            &app.to_string_lossy(),
+        ],
+    )?;
+    Ok(exe)
+}
+
+pub fn plist(spec: &ServiceSpec) -> String {
+    let mut prog = format!("    <string>{}</string>\n", xml(&spec.binary.to_string_lossy()));
+    for a in args(spec) {
+        prog.push_str(&format!("    <string>{}</string>\n", xml(&a)));
+    }
+    let log = xml(&log_path(&spec.label).to_string_lossy());
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Generated by sdrive (synology-drive-rs). Remove with: sdrive service uninstall {local} -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>{bundle}</string>
+  <key>ProgramArguments</key>
+  <array>
+{prog}  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{log}</string>
+  <key>StandardErrorPath</key>
+  <string>{log}</string>
+</dict>
+</plist>
+"#,
+        label = xml(&spec.label),
+        bundle = BUNDLE_ID,
+        local = xml(&spec.local.to_string_lossy()),
+    )
+}
+
+pub fn unit(spec: &ServiceSpec) -> String {
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let cmd: Vec<String> = std::iter::once(spec.binary.to_string_lossy().into_owned())
+        .chain(args(spec))
+        .map(|a| quote(&a))
+        .collect();
+    format!(
+        "# Generated by sdrive (synology-drive-rs)\n[Unit]\nDescription=sdrive sync {local}\nAfter=network-online.target\n\n\
+         [Service]\nExecStart={cmd}\nRestart=always\nRestartSec=30\nNice=10\nIOSchedulingClass=idle\n\n[Install]\nWantedBy=default.target\n",
+        local = spec.local.display(),
+        cmd = cmd.join(" ")
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------------------------
+
+fn registry_path() -> PathBuf {
+    crate::profile::config_dir().join("services.json")
+}
+
+pub fn registry() -> Result<BTreeMap<String, ServiceSpec>> {
+    let p = registry_path();
+    if !p.exists() {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_str(&std::fs::read_to_string(&p)?).with_context(|| format!("bad {}", p.display()))
+}
+
+fn save_registry(r: &BTreeMap<String, ServiceSpec>) -> Result<()> {
+    std::fs::create_dir_all(crate::profile::config_dir())?;
+    std::fs::write(registry_path(), serde_json::to_string_pretty(r)?)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Install / uninstall / state
+// ---------------------------------------------------------------------------------------------
+
+fn uid() -> Result<String> {
+    let o = Command::new("id").arg("-u").output()?;
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_owned())
+}
+
+fn run(cmd: &str, args: &[&str]) -> Result<String> {
+    let o = Command::new(cmd)
+        .args(args)
+        .output()
+        .with_context(|| format!("cannot run {cmd}"))?;
+    if !o.status.success() {
+        bail!(
+            "{cmd} {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// Write the agent/unit and start it. Replaces an earlier sdrive agent for the same folder.
+pub fn install(spec: &ServiceSpec) -> Result<PathBuf> {
+    let path = if cfg!(target_os = "macos") {
+        let p = plist_path(&spec.label);
+        if p.exists() && !std::fs::read_to_string(&p)?.contains("Generated by sdrive") {
+            bail!(
+                "{} exists and was not written by sdrive; refusing to replace it",
+                p.display()
+            );
+        }
+        std::fs::create_dir_all(p.parent().context("no parent")?)?;
+        std::fs::create_dir_all(log_path(&spec.label).parent().context("no parent")?)?;
+        let domain = format!("gui/{}", uid()?);
+        let _ = run("launchctl", &["bootout", &format!("{domain}/{}", spec.label)]);
+        std::fs::write(&p, plist(spec))?;
+        run("launchctl", &["bootstrap", &domain, &p.to_string_lossy()])?;
+        p
+    } else if cfg!(target_os = "linux") {
+        let p = unit_path(&spec.label);
+        std::fs::create_dir_all(p.parent().context("no parent")?)?;
+        std::fs::write(&p, unit(spec))?;
+        run("systemctl", &["--user", "daemon-reload"])?;
+        run(
+            "systemctl",
+            &["--user", "enable", "--now", &format!("{}.service", spec.label)],
+        )?;
+        p
+    } else {
+        bail!("background service is supported on macOS and Linux only");
+    };
+    let mut reg = registry()?;
+    reg.insert(spec.label.clone(), spec.clone());
+    save_registry(&reg)?;
+    Ok(path)
+}
+
+pub fn uninstall(label: &str) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        let _ = run("launchctl", &["bootout", &format!("gui/{}/{label}", uid()?)]);
+        let p = plist_path(label);
+        if p.exists() {
+            std::fs::remove_file(p)?;
+        }
+    } else if cfg!(target_os = "linux") {
+        let _ = run(
+            "systemctl",
+            &["--user", "disable", "--now", &format!("{label}.service")],
+        );
+        let p = unit_path(label);
+        if p.exists() {
+            std::fs::remove_file(p)?;
+        }
+        let _ = run("systemctl", &["--user", "daemon-reload"]);
+    }
+    let mut reg = registry()?;
+    reg.remove(label);
+    save_registry(&reg)
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct AgentState {
+    pub loaded: bool,
+    pub running: bool,
+    pub pid: Option<u64>,
+    pub last_exit: Option<String>,
+}
+
+pub fn state(label: &str) -> AgentState {
+    let mut st = AgentState::default();
+    if cfg!(target_os = "macos") {
+        let Ok(u) = uid() else { return st };
+        let Ok(out) = run("launchctl", &["print", &format!("gui/{u}/{label}")]) else {
+            return st;
+        };
+        st.loaded = true;
+        // Only the service's own (first, least indented) keys: nested sections repeat "state =".
+        let (mut seen_state, mut seen_pid) = (false, false);
+        for line in out
+            .lines()
+            .filter(|l| l.starts_with('\t') && !l.starts_with("\t\t"))
+            .map(str::trim)
+        {
+            if let Some(v) = line.strip_prefix("state = ")
+                && !seen_state
+            {
+                st.running = v == "running";
+                seen_state = true;
+            } else if let Some(v) = line.strip_prefix("pid = ")
+                && !seen_pid
+            {
+                st.pid = v.parse().ok();
+                seen_pid = true;
+            } else if let Some(v) = line.strip_prefix("last exit code = ") {
+                st.last_exit = Some(v.to_owned());
+            }
+        }
+    } else if cfg!(target_os = "linux")
+        && let Ok(out) = run("systemctl", &["--user", "is-active", &format!("{label}.service")])
+    {
+        st.loaded = true;
+        st.running = out.trim() == "active";
+    }
+    st
+}
+
+/// Last `n` lines of the agent's log.
+pub fn tail_log(label: &str, n: usize) -> Result<String> {
+    if cfg!(target_os = "linux") {
+        return run(
+            "journalctl",
+            &[
+                "--user",
+                "-u",
+                &format!("{label}.service"),
+                "-n",
+                &n.to_string(),
+                "--no-pager",
+            ],
+        );
+    }
+    let p = log_path(label);
+    let text = std::fs::read_to_string(&p).with_context(|| format!("no log yet at {}", p.display()))?;
+    let lines: Vec<&str> = text.lines().collect();
+    Ok(lines[lines.len().saturating_sub(n)..].join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec() -> ServiceSpec {
+        ServiceSpec {
+            label: label_for(Path::new("/Users/x/SynologyDriveTest/sync a&b")),
+            local: "/Users/x/SynologyDriveTest/sync a&b".into(),
+            remote: "/mydrive/sdrive-test".into(),
+            interval: 30,
+            conflict: "keep-both".into(),
+            max_deletes: 20,
+            write_roots: vec!["/mydrive/sdrive-test".into()],
+            binary: "/Users/x/.cargo/bin/sdrive".into(),
+        }
+    }
+
+    #[test]
+    fn labels_are_stable_and_safe() {
+        let a = label_for(Path::new("/Users/x/SynologyDriveTest/sync a&b"));
+        assert_eq!(a, label_for(Path::new("/Users/x/SynologyDriveTest/sync a&b")));
+        assert!(a.starts_with("io.github.denisq.sdrive.sync-a-b-"));
+        assert_ne!(a, label_for(Path::new("/Users/y/SynologyDriveTest/sync a&b")));
+        assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'));
+    }
+
+    #[test]
+    fn plist_runs_sync_watch_with_guards() {
+        let p = plist(&spec());
+        assert!(p.contains("<string>/Users/x/.cargo/bin/sdrive</string>"));
+        assert!(p.contains("<string>--write-root</string>\n    <string>/mydrive/sdrive-test</string>"));
+        assert!(p.contains("<string>sync</string>"));
+        assert!(
+            p.contains("<string>/Users/x/SynologyDriveTest/sync a&amp;b</string>"),
+            "XML-escaped path"
+        );
+        assert!(p.contains("<string>--watch</string>"));
+        assert!(p.contains("<key>KeepAlive</key>\n  <true/>"));
+        assert!(p.contains("Generated by sdrive"));
+        let args = args(&spec());
+        assert_eq!(
+            &args[..2],
+            &["--auth", "own"],
+            "service never uses the official session"
+        );
+    }
+
+    #[test]
+    fn unit_quotes_arguments() {
+        let u = unit(&spec());
+        assert!(u.contains("ExecStart=\"/Users/x/.cargo/bin/sdrive\" \"--auth\" \"own\""));
+        assert!(u.contains("\"/Users/x/SynologyDriveTest/sync a&b\""));
+        assert!(u.contains("Restart=always"));
+    }
+}

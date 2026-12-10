@@ -62,6 +62,8 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
   conflicts keep both copies, deletions go to `.trash` / the Drive recycle bin, `--watch`,
   `--dry-run`, mass-delete and empty-folder guards. Writes are confined to `--write-root`
   (default `/mydrive/sdrive-test`) and need `sdrive login`. Plus `put`, `mkdir`, `mv`, `rm`.
+- **Background service** (`service install LOCAL REMOTE`): a launchd agent that keeps a folder in
+  sync, restarts at login and after crashes, and reports its state with `service list`.
 - `--json` on every command, exit codes for scripts (see [CLI.md](CLI.md)).
 - Without `sdrive login`, the tool can reuse the official client's session (it copies its database
   and opens the copy read-only). Requests are limited to an allow-list of read actions.

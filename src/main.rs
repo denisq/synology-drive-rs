@@ -175,6 +175,11 @@ enum Cmd {
         #[arg(long)]
         init_existing: bool,
     },
+    /// Run `sync --watch` in the background for a folder pair (launchd agent on macOS).
+    Service {
+        #[command(subcommand)]
+        cmd: ServiceCmd,
+    },
     /// Create a folder on the NAS (only under --write-root; needs `sdrive login`).
     Mkdir { path: String },
     /// Upload a local file to the NAS (only under --write-root; needs `sdrive login`).
@@ -222,6 +227,35 @@ enum Cmd {
         #[arg(long)]
         out: Option<std::path::PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Install and start a background sync for LOCAL <-> REMOTE (restarts at login and on crash).
+    Install {
+        local: std::path::PathBuf,
+        remote: String,
+        /// Seconds between checks.
+        #[arg(long, default_value_t = 30)]
+        interval: u64,
+        #[arg(long, value_enum, default_value_t = synology_drive_rs::sync::ConflictPolicy::KeepBoth)]
+        conflict: synology_drive_rs::sync::ConflictPolicy,
+        #[arg(long, default_value_t = 20)]
+        max_deletes: usize,
+        /// sdrive binary the agent runs (default: this one; a cargo target/ build is refused).
+        #[arg(long)]
+        binary: Option<std::path::PathBuf>,
+    },
+    /// Show installed background syncs with their state and last result.
+    List,
+    /// Show the last log lines of a background sync.
+    Logs {
+        local: std::path::PathBuf,
+        #[arg(short = 'n', long, default_value_t = 40)]
+        lines: usize,
+    },
+    /// Stop and remove a background sync (local files and the NAS are untouched).
+    Uninstall { local: std::path::PathBuf },
 }
 
 fn parse_size(s: &str) -> Result<u64, String> {
@@ -504,6 +538,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 init_existing: *init_existing,
             },
         ),
+        Cmd::Service { cmd } => service_cmd(cli, cmd),
         Cmd::Mkdir { path } => {
             let mut c = connect_for_writes(cli)?;
             let p = drive_path(path);
@@ -1376,57 +1411,73 @@ fn host_tag() -> String {
     if h.is_empty() { "this-mac".into() } else { h }
 }
 
-fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Result<i32> {
-    use synology_drive_rs::sync;
-    let remote = drive_path(remote);
-    let dest = absolute(local)?;
-    let mut client = connect_for_writes(cli)?;
-    client.check_write_path(&remote)?;
-    let mut policy = dest_policy(o.allow_any_dest);
-    policy.allow_nonempty = o.init_existing;
-    let kind = mirror::check_destination(&dest, &remote, &policy)?;
+/// Everything a sync pass needs that survives between passes in --watch mode.
+struct SyncCtx {
+    client: Client,
+    dest: std::path::PathBuf,
+    remote: String,
+    kind: DestKind,
+    host: String,
+}
 
-    match client.stat(&remote) {
-        Ok(n) if client::Node::from(&n).is_dir() => {}
-        Ok(_) => bail!("{remote} is a file, not a folder"),
-        Err(e) if mirror::is_gone(&e) => {
-            if o.dry_run {
-                eprintln!("(would create {remote} on the NAS)");
-            } else {
-                client.mkdir(&remote)?;
-                eprintln!("created {remote} on the NAS");
+struct PassResult {
+    noop: bool,
+    deferred: bool,
+    failed: usize,
+}
+
+fn ts() -> String {
+    format!("{} UTC", fmt::utc(mirror::unix_secs(std::time::SystemTime::now())))
+}
+
+impl SyncCtx {
+    fn prepare(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Result<Self> {
+        let remote = drive_path(remote);
+        let dest = absolute(local)?;
+        let mut client = connect_for_writes(cli)?;
+        client.check_write_path(&remote)?;
+        let mut policy = dest_policy(o.allow_any_dest);
+        policy.allow_nonempty = o.init_existing;
+        let kind = mirror::check_destination(&dest, &remote, &policy)?;
+        match client.stat(&remote) {
+            Ok(n) if client::Node::from(&n).is_dir() => {}
+            Ok(_) => bail!("{remote} is a file, not a folder"),
+            Err(e) if mirror::is_gone(&e) => {
+                if o.dry_run {
+                    eprintln!("(would create {remote} on the NAS)");
+                } else {
+                    client.mkdir(&remote)?;
+                    eprintln!("created {remote} on the NAS");
+                }
             }
+            Err(e) => return Err(e),
         }
-        Err(e) => return Err(e),
+        if !o.dry_run {
+            std::fs::create_dir_all(&dest)?;
+        }
+        Ok(Self {
+            client,
+            dest,
+            remote,
+            kind,
+            host: host_tag(),
+        })
     }
-    if !o.dry_run {
-        std::fs::create_dir_all(&dest)?;
-    }
-    let host = host_tag();
-    let mut last_signature = String::new();
-    let mut busy_runs = 0u32;
-    loop {
-        let head = client.journal_head(&remote)?;
-        let mut skipped = Vec::new();
-        let remote_tree: Vec<_> = if o.dry_run && client.stat(&remote).is_err() {
-            Vec::new()
-        } else {
-            mirror::walk(&mut client, &remote, 100_000, &mut skipped)?
-                .into_iter()
-                .filter(|e| !e.rel.split('/').any(sync::ignored))
-                .collect()
-        };
+
+    /// One sync pass. Cheap when nothing changed: journal head + local scan, compared with the
+    /// signature stored after the last complete pass.
+    fn pass(&mut self, cli: &Cli, o: &SyncOpts) -> Result<PassResult> {
+        use synology_drive_rs::sync;
+        let (dest, remote) = (self.dest.clone(), self.remote.clone());
+        let head = self.client.journal_head(&remote)?;
         let now = mirror::unix_secs(std::time::SystemTime::now());
+        let mut skipped = Vec::new();
         let mut unstable = std::collections::BTreeSet::new();
         let local_tree = if dest.exists() {
             sync::scan_local(&dest, o.settle, now, &mut skipped, &mut unstable)?
         } else {
             Vec::new()
         };
-        for sk in &skipped {
-            eprintln!("warning: skipping {sk}");
-        }
-        // Cheap change detection for --watch: journal head + local sizes/mtimes/inodes.
         let signature = format!(
             "{head}|{}",
             local_tree
@@ -1435,16 +1486,27 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
                 .collect::<Vec<_>>()
                 .join("|")
         );
-        if o.watch && signature == last_signature && unstable.is_empty() {
-            std::thread::sleep(Duration::from_secs(o.interval.max(3)));
-            continue;
+        let has_state = self.kind == DestKind::Ours || dest.join(mirror::STATE_DIR).exists();
+        let db = if has_state { Some(StateDb::open(&dest)?) } else { None };
+        if !o.dry_run
+            && let Some(d) = &db
+            && d.meta("last_signature")?.as_deref() == Some(signature.as_str())
+        {
+            d.set_meta("last_check", &now.to_string())?;
+            d.set_meta("last_error", "")?;
+            return Ok(PassResult {
+                noop: true,
+                deferred: false,
+                failed: 0,
+            });
         }
-
-        let db = if kind == DestKind::Ours || dest.join(mirror::STATE_DIR).exists() {
-            Some(StateDb::open(&dest)?)
-        } else {
-            None
-        };
+        for sk in &skipped {
+            eprintln!("warning: skipping {sk}");
+        }
+        let remote_tree: Vec<_> = mirror::walk(&mut self.client, &remote, 100_000, &mut Vec::new())?
+            .into_iter()
+            .filter(|e| !e.rel.split('/').any(sync::ignored))
+            .collect();
         let base = match &db {
             Some(d) => d.all()?,
             None => Default::default(),
@@ -1465,10 +1527,11 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
         let oracle = sync::content_oracle(&dest);
         let plan = sync::plan_sync(&remote_tree, &local_tree, &base, o.conflict, &unstable, &oracle);
         let deletes = plan.deletes();
+        let real =
+            |a: &&sync::SyncAction| !matches!(a, sync::SyncAction::Adopt { .. } | sync::SyncAction::Forget { .. });
         if !cli.json {
-            // Real runs log each action as it happens; the plan itself is only shown for --dry-run.
-            for a in plan.actions.iter().filter(|_| o.dry_run) {
-                if !matches!(a, sync::SyncAction::Adopt { .. } | sync::SyncAction::Forget { .. }) {
+            if o.dry_run {
+                for a in plan.actions.iter().filter(real) {
                     println!("{}", sync::describe(a));
                 }
             }
@@ -1489,14 +1552,15 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
             } else {
                 eprintln!(
                     "dry run: {} action(s), {n} transfer(s) ({} to download), {deletes} deletion(s); nothing changed",
-                    plan.actions
-                        .iter()
-                        .filter(|a| !matches!(a, sync::SyncAction::Adopt { .. } | sync::SyncAction::Forget { .. }))
-                        .count(),
+                    plan.actions.iter().filter(real).count(),
                     fmt::size(bytes)
                 );
             }
-            return Ok(EXIT_OK);
+            return Ok(PassResult {
+                noop: true,
+                deferred: false,
+                failed: 0,
+            });
         }
         let db = match db {
             Some(d) => d,
@@ -1511,55 +1575,264 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
             m: Mirror {
                 dest: dest.clone(),
                 db,
-                client: &mut client,
+                client: &mut self.client,
                 run_id: run_id(),
                 verbose: !cli.json,
             },
             remote_root: remote.clone(),
-            host: host.clone(),
+            host: self.host.clone(),
         };
         let mut out = sync::SyncOutcome::default();
         syncer.apply(&plan, &mut out)?;
-        syncer.m.db.set_cursor(head)?;
+        let db = &syncer.m.db;
+        db.set_cursor(head)?;
+        let summary = format!(
+            "{} down, {} up, {} renamed, {} folders created, {} trashed locally, {} removed on NAS, {} conflict(s), {} failed",
+            out.downloaded,
+            out.uploaded,
+            out.renamed_local + out.renamed_remote,
+            out.created_local + out.created_remote,
+            out.trashed_local,
+            out.removed_remote,
+            out.conflicts.len(),
+            out.failed.len()
+        );
+        db.set_meta("last_sync", &now.to_string())?;
+        db.set_meta("last_check", &now.to_string())?;
+        db.set_meta("last_result", &summary)?;
+        db.set_meta("last_error", "")?;
+        // Only a clean, settled pass may be skipped next time; our own writes changed the journal
+        // and the folder, so the next pass re-checks once.
+        let noop = plan.is_noop();
+        let settled = noop && plan.deferred.is_empty() && out.failed.is_empty();
+        db.set_meta("last_signature", if settled { signature.as_str() } else { "" })?;
         if cli.json {
             print_json(&json!({ "remote": remote, "local": dest, "result": out }))?;
-        } else if !plan.is_noop() || !o.watch {
+        } else if !noop || !o.watch {
             eprintln!(
-                "sync: {} down, {} up, {} renamed, {} folders created, {} trashed locally, {} removed on NAS, {} conflict(s), {} failed",
-                out.downloaded,
-                out.uploaded,
-                out.renamed_local + out.renamed_remote,
-                out.created_local + out.created_remote,
-                out.trashed_local,
-                out.removed_remote,
-                out.conflicts.len(),
-                out.failed.len()
+                "{}sync: {summary}",
+                if o.watch { format!("[{}] ", ts()) } else { String::new() }
             );
         }
-        if !o.watch {
-            return Ok(if out.failed.is_empty() { EXIT_OK } else { EXIT_ERROR });
-        }
-        // Re-scan soon after changes (our own writes changed the journal and local files), but
-        // never spin: after 5 busy runs in a row, wait the full interval.
-        // Deferred files (still being written) must be looked at again once they settle.
-        last_signature = if plan.is_noop() && plan.deferred.is_empty() {
-            signature
-        } else {
-            String::new()
+        Ok(PassResult {
+            noop,
+            deferred: !plan.deferred.is_empty(),
+            failed: out.failed.len(),
+        })
+    }
+}
+
+fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Result<i32> {
+    if !o.watch {
+        let mut ctx = SyncCtx::prepare(cli, local, remote, o)?;
+        let r = ctx.pass(cli, o)?;
+        return Ok(if r.failed == 0 { EXIT_OK } else { EXIT_ERROR });
+    }
+    // Supervised loop for --watch and the background service: never exits on an error; it logs,
+    // reconnects and backs off (up to 5 minutes), so a sleeping NAS or a network change heals.
+    let interval = Duration::from_secs(o.interval.max(3));
+    let mut ctx: Option<SyncCtx> = None;
+    let mut backoff = interval;
+    let mut busy = 0u32;
+    eprintln!(
+        "[{}] watching {} <-> {} every {}s",
+        ts(),
+        absolute(local)?.display(),
+        drive_path(remote),
+        interval.as_secs()
+    );
+    loop {
+        let res = (|| -> Result<PassResult> {
+            if ctx.is_none() {
+                ctx = Some(SyncCtx::prepare(cli, local, remote, o)?);
+            }
+            ctx.as_mut()
+                .map_or_else(|| bail!("no sync context"), |c| c.pass(cli, o))
+        })();
+        let wait = match res {
+            Ok(r) => {
+                backoff = interval;
+                busy = if r.noop && !r.deferred { 0 } else { busy + 1 };
+                // After work, look again soon (to confirm a clean state), but never spin.
+                if busy > 0 && busy < 5 {
+                    Duration::from_secs(2)
+                } else {
+                    interval
+                }
+            }
+            Err(e) => {
+                eprintln!("[{}] error: {e:#}; retrying in {}s", ts(), backoff.as_secs());
+                if absolute(local)?.join(mirror::STATE_DIR).exists()
+                    && let Ok(d) = StateDb::open(&absolute(local)?)
+                {
+                    let _ = d.set_meta("last_error", &format!("{} {e:#}", ts()));
+                }
+                ctx = None;
+                let w = backoff;
+                backoff = (backoff * 2).min(Duration::from_secs(300));
+                w
+            }
         };
-        busy_runs = if plan.is_noop() { 0 } else { busy_runs + 1 };
-        if busy_runs >= 5 {
+        std::thread::sleep(wait);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// service (background sync)
+// ---------------------------------------------------------------------------------------------
+
+fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
+    use synology_drive_rs::service;
+    match cmd {
+        ServiceCmd::Install {
+            local,
+            remote,
+            interval,
+            conflict,
+            max_deletes,
+            binary,
+        } => {
+            let local = absolute(local)?;
+            let remote = drive_path(remote);
+            let binary = match binary {
+                Some(b) => absolute(b)?,
+                None => std::env::current_exe()?.canonicalize()?,
+            };
+            if binary.components().any(|c| c.as_os_str() == "target") && binary.to_string_lossy().contains("/target/") {
+                bail!(
+                    "{} is a cargo build output that changes on every build; install a stable copy first \
+                     (`cargo install --path .`, then run that sdrive) or pass --binary",
+                    binary.display()
+                );
+            }
+            // Validate everything the agent will need (login, write root, folders) with a dry run.
+            let opts = SyncOpts {
+                dry_run: true,
+                conflict: *conflict,
+                max_deletes: *max_deletes,
+                watch: false,
+                interval: *interval,
+                settle: 3,
+                allow_any_dest: false,
+                init_existing: false,
+            };
+            SyncCtx::prepare(cli, &local, &remote, &opts).context("the pair is not ready for a background sync")?;
+            // On macOS the agent runs from an app wrapper so it can get the Local Network permission.
+            let binary = if cfg!(target_os = "macos") {
+                service::make_app_bundle(&binary)?
+            } else {
+                binary
+            };
+            let spec = service::ServiceSpec {
+                label: service::label_for(&local),
+                local: local.clone(),
+                remote: remote.clone(),
+                interval: (*interval).max(5),
+                conflict: clap::ValueEnum::to_possible_value(conflict)
+                    .map(|v| v.get_name().to_owned())
+                    .unwrap_or_default(),
+                max_deletes: *max_deletes,
+                write_roots: cli.write_roots.iter().map(|r| drive_path(r)).collect(),
+                binary,
+            };
+            let path = service::install(&spec)?;
+            if cfg!(target_os = "macos") {
+                eprintln!(
+                    "macOS will ask whether \"sdrive\" may use the local network: allow it. If no prompt appears, add\n  \
+                     ~/Applications/sdrive.app with \"+\" in System Settings > Privacy & Security > Local Network."
+                );
+            }
             eprintln!(
-                "warning: 5 sync runs in a row found work; slowing down to every {}s",
-                o.interval.max(3)
+                "installed {} -> {}\n  agent: {}\n  log:   {}\n  check: sdrive service list   stop: sdrive service uninstall {}",
+                local.display(),
+                remote,
+                path.display(),
+                service::log_path(&spec.label).display(),
+                local.display()
             );
-            busy_runs = 0;
+            Ok(EXIT_OK)
         }
-        std::thread::sleep(Duration::from_secs(if plan.is_noop() || busy_runs == 0 {
-            o.interval.max(3)
-        } else {
-            1
-        }));
+        ServiceCmd::List => {
+            let reg = service::registry()?;
+            let mut rows = Vec::new();
+            for spec in reg.values() {
+                let st = service::state(&spec.label);
+                let meta = |k: &str| -> Option<String> {
+                    if !spec.local.join(mirror::STATE_DIR).exists() {
+                        return None;
+                    }
+                    StateDb::open(&spec.local)
+                        .ok()?
+                        .meta(k)
+                        .ok()
+                        .flatten()
+                        .filter(|v| !v.is_empty())
+                };
+                let when = |k: &str| meta(k).and_then(|v| v.parse::<u64>().ok()).map(fmt::utc);
+                rows.push(json!({
+                    "label": spec.label, "local": spec.local, "remote": spec.remote,
+                    "running": st.running, "loaded": st.loaded, "pid": st.pid, "last_exit": st.last_exit,
+                    "last_check": when("last_check"), "last_sync": when("last_sync"),
+                    "last_result": meta("last_result"), "last_error": meta("last_error"),
+                }));
+            }
+            if cli.json {
+                print_json(&serde_json::Value::Array(rows))?;
+                return Ok(EXIT_OK);
+            }
+            if rows.is_empty() {
+                println!("no background syncs installed");
+            }
+            let mut bad = false;
+            for r in &rows {
+                let running = r["running"].as_bool().unwrap_or(false);
+                bad |= !running || r["last_error"].is_string();
+                println!(
+                    "{} <-> {}",
+                    r["local"].as_str().unwrap_or(""),
+                    r["remote"].as_str().unwrap_or("")
+                );
+                println!(
+                    "  agent       {}{}",
+                    if running {
+                        "running"
+                    } else if r["loaded"].as_bool().unwrap_or(false) {
+                        "loaded, NOT running"
+                    } else {
+                        "NOT loaded"
+                    },
+                    r["pid"].as_u64().map(|p| format!(" (pid {p})")).unwrap_or_default()
+                );
+                println!("  last check  {} UTC", r["last_check"].as_str().unwrap_or("-"));
+                println!(
+                    "  last sync   {} UTC: {}",
+                    r["last_sync"].as_str().unwrap_or("-"),
+                    r["last_result"].as_str().unwrap_or("-")
+                );
+                if let Some(e) = r["last_error"].as_str() {
+                    println!("  last error  {e}");
+                }
+            }
+            Ok(if bad { EXIT_PENDING } else { EXIT_OK })
+        }
+        ServiceCmd::Logs { local, lines } => {
+            let label = service::label_for(&absolute(local)?);
+            println!("{}", service::tail_log(&label, *lines)?);
+            Ok(EXIT_OK)
+        }
+        ServiceCmd::Uninstall { local } => {
+            let local = absolute(local)?;
+            let label = service::label_for(&local);
+            if !service::registry()?.contains_key(&label) {
+                bail!("no background sync installed for {}", local.display());
+            }
+            service::uninstall(&label)?;
+            eprintln!(
+                "stopped and removed the background sync for {} (files untouched)",
+                local.display()
+            );
+            Ok(EXIT_OK)
+        }
     }
 }
 

@@ -102,7 +102,7 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 | `sdrive verify LOCAL` | **now** | Re-list the server folder and compare every local file by size, MD4 and mtime. Exit 2 on any difference. |
 | `sdrive sync LOCAL REMOTE [--dry-run] [--conflict keep-both\|newer\|server\|local] [--watch] [--max-deletes N] [--init-existing]` | **now** | Two-way sync, three-way merge against sdrive's own state DB (`LOCAL/.sdrive/state.sqlite`). Renames are replayed as renames (server: file id; local: inode). Conflicts keep both by default (`name (conflict <host> <date>).ext` on both sides). A delete never wins over an edit made on the other side. Local deletions go to `LOCAL/.trash/<run>/`, server deletions to the Drive recycle bin. Files changed in the last `--settle` seconds wait for the next run. `--watch` re-syncs on any change (polling). |
 | `sdrive sync status [PAIR]` | P3 | Truthful per-pair state: cursor vs head, local scan backlog, conflicts. |
-| `sdrive service install\|uninstall\|start\|stop\|logs` | P3 | Run the configured sync pairs in the background: a `launchd` agent on macOS (`~/Library/LaunchAgents`), a `systemd --user` unit on Linux. Status through `sdrive status --own` or a local socket. |
+| `sdrive service install LOCAL REMOTE [--interval S] [--conflict …] [--max-deletes N]` / `list` / `logs LOCAL` / `uninstall LOCAL` | **now** | Runs `sync LOCAL REMOTE --watch` in the background: a launchd agent on macOS (`~/Library/LaunchAgents/io.github.denisq.sdrive.<folder>-<hash>.plist`, restarted at login and on crash, low-priority I/O, log in `~/Library/Logs/sdrive/`), a `systemd --user` unit on Linux (untested). `install` validates the pair with a dry run first and refuses a cargo `target/` binary. `list` shows the agent state, last check, last sync result and last error (exit 2 if something is wrong). |
 
 ### Debugging
 
@@ -117,6 +117,22 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 - Nothing is deleted: server deletions, local edits that would be overwritten, and items in the way are moved to `LOCAL/.trash/<run>/`.
 - Limits: `--max-files 2000` and `--max-bytes 2G` by default; the plan is shown and the run refused when it is bigger.
 - Every downloaded file is written to `.sdrive/tmp/<id>.part`, checked (size + MD4), given the server mtime, then renamed into place.
+
+## Background service on macOS: Local Network permission
+
+A command-line binary started by launchd has no app identity, so macOS's Local Network privacy
+silently refuses its connections to the NAS (`No route to host`, os error 65): the same mechanism
+that broke Synology's File Provider extension. `sdrive service install` therefore copies the
+binary into `~/Applications/sdrive.app` (bundle id `io.github.denisq.sdrive`, with an
+`NSLocalNetworkUsageDescription`, ad-hoc signed) and the agent runs it from there
+(`AssociatedBundleIdentifiers` points at it). macOS then asks once whether "sdrive" may use the
+local network; if no prompt appears, add `~/Applications/sdrive.app` with "+" in System Settings →
+Privacy & Security → Local Network. Verified: the agent connected after that, and the permission
+survived reinstalling (new code signature, same bundle id).
+
+The supervised `--watch` loop never exits on errors (sleeping NAS, network change, refused run):
+it logs, reconnects and backs off up to 5 minutes. A pass where nothing changed costs one request
+(journal head) plus a local scan.
 
 ## Phase-3 safety rules (writes)
 
