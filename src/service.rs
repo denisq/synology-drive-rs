@@ -16,7 +16,7 @@ pub const LABEL_PREFIX: &str = "io.github.denisq.sdrive.";
 /// Bundle id of the small app wrapper the macOS agent runs from (Local Network permission).
 pub const BUNDLE_ID: &str = "io.github.denisq.sdrive";
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServiceSpec {
     pub label: String,
     pub local: PathBuf,
@@ -35,6 +35,18 @@ pub struct ServiceSpec {
     /// Stopped by `sdrive service pause` (agent unloaded, plist parked).
     #[serde(default)]
     pub paused: bool,
+    /// Selective sync: `--exclude` values.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    /// `--max-size` in bytes.
+    #[serde(default)]
+    pub max_size: Option<u64>,
+    /// `--direction` (empty: two-way).
+    #[serde(default)]
+    pub direction: String,
+    /// `--keep-on-nas`.
+    #[serde(default)]
+    pub keep_on_nas: bool,
 }
 
 fn home() -> PathBuf {
@@ -88,6 +100,21 @@ pub fn args(spec: &ServiceSpec) -> Vec<String> {
     if spec.init_existing {
         a.push("--init-existing".into());
     }
+    for e in &spec.exclude {
+        a.push("--exclude".into());
+        a.push(e.clone());
+    }
+    if let Some(m) = spec.max_size {
+        a.push("--max-size".into());
+        a.push(m.to_string());
+    }
+    if !spec.direction.is_empty() && spec.direction != "two-way" {
+        a.push("--direction".into());
+        a.push(spec.direction.clone());
+    }
+    if spec.keep_on_nas {
+        a.push("--keep-on-nas".into());
+    }
     a
 }
 
@@ -114,18 +141,49 @@ fn unit_path(label: &str) -> PathBuf {
 /// launchd has no app identity, so it is silently refused ("No route to host"). Wrap the binary
 /// in `~/Applications/sdrive.app` with a bundle id and an `NSLocalNetworkUsageDescription`,
 /// ad-hoc sign it, and return the executable inside.
-pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
-    let app = home().join("Applications/sdrive.app");
-    let macos = app.join("Contents/MacOS");
-    std::fs::create_dir_all(&macos)?;
-    let exe = macos.join("sdrive");
-    if exe != binary {
-        // Copy to a temporary name first: the running agent may still use the old file.
-        let tmp = macos.join("sdrive.new");
-        std::fs::copy(binary, &tmp).with_context(|| format!("cannot copy {}", binary.display()))?;
-        std::fs::rename(&tmp, &exe)?;
+/// `~/Applications/sdrive.app`.
+pub fn app_path() -> PathBuf {
+    home().join("Applications/sdrive.app")
+}
+
+/// Copy `from` to `to` through a temporary name: a running agent or app may still use the old file.
+fn replace_file(from: &Path, to: &Path) -> Result<()> {
+    if from == to {
+        return Ok(());
     }
+    let tmp = to.with_extension("new");
+    std::fs::copy(from, &tmp).with_context(|| format!("cannot copy {}", from.display()))?;
+    std::fs::rename(&tmp, to)?;
+    Ok(())
+}
+
+/// Build (or refresh) `~/Applications/sdrive.app`, the one bundle that holds both the background
+/// agent (`Contents/MacOS/sdrive`, run by launchd) and, when `sdrive-ui` sits next to `binary`,
+/// the menu-bar app as the bundle's main program. One bundle id means one Local Network
+/// permission for both. Returns the agent's path inside the bundle.
+pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
+    let app = app_path();
+    let macos = app.join("Contents/MacOS");
+    let resources = app.join("Contents/Resources");
+    std::fs::create_dir_all(&macos)?;
+    std::fs::create_dir_all(&resources)?;
+    let exe = macos.join("sdrive");
+    replace_file(binary, &exe)?;
+    let ui_src = binary.with_file_name("sdrive-ui");
+    let ui = macos.join("sdrive-ui");
+    let has_ui = if ui_src.exists() {
+        replace_file(&ui_src, &ui)?;
+        true
+    } else {
+        ui.exists()
+    };
+    std::fs::write(resources.join("AppIcon.icns"), APP_ICON)?;
     let version = env!("CARGO_PKG_VERSION");
+    let (main, background_only) = if has_ui {
+        ("sdrive-ui", "")
+    } else {
+        ("sdrive", "\n  <key>LSBackgroundOnly</key><true/>")
+    };
     std::fs::write(
         app.join("Contents/Info.plist"),
         format!(
@@ -135,13 +193,15 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
 <dict>
   <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
   <key>CFBundleName</key><string>sdrive</string>
-  <key>CFBundleDisplayName</key><string>sdrive (Synology Drive sync)</string>
-  <key>CFBundleExecutable</key><string>sdrive</string>
+  <key>CFBundleDisplayName</key><string>sdrive</string>
+  <key>CFBundleExecutable</key><string>{main}</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>
   <key>CFBundleVersion</key><string>{version}</string>
-  <key>LSUIElement</key><true/>
-  <key>LSBackgroundOnly</key><true/>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>LSUIElement</key><true/>{background_only}
   <key>NSLocalNetworkUsageDescription</key>
   <string>sdrive syncs your folders with your Synology NAS over the local network.</string>
 </dict>
@@ -153,6 +213,7 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
         "codesign",
         &[
             "--force",
+            "--deep",
             "--sign",
             "-",
             "--identifier",
@@ -161,6 +222,52 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
         ],
     )?;
     Ok(exe)
+}
+
+/// The app icon, built by `assets/icon/make_icon.swift`.
+const APP_ICON: &[u8] = include_bytes!("../assets/AppIcon.icns");
+
+/// LaunchAgent that opens the menu-bar app at login (no KeepAlive: "Quit" stays quit).
+pub const LOGIN_ITEM_LABEL: &str = "io.github.denisq.sdrive.app";
+
+pub fn login_item_path() -> PathBuf {
+    home().join(format!("Library/LaunchAgents/{LOGIN_ITEM_LABEL}.plist"))
+}
+
+pub fn set_open_at_login(on: bool) -> Result<()> {
+    let path = login_item_path();
+    if on {
+        let ui = app_path().join("Contents/MacOS/sdrive-ui");
+        if !ui.exists() {
+            bail!(
+                "{} is missing: install the app first (cargo install --path . --features ui; sdrive app install)",
+                ui.display()
+            );
+        }
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(
+            &path,
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Generated by sdrive (synology-drive-rs). Remove with: sdrive app install --no-open-at-login -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>{LOGIN_ITEM_LABEL}</string>
+  <key>ProgramArguments</key><array><string>/usr/bin/open</string><string>-a</string><string>{}</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>AssociatedBundleIdentifiers</key><string>{BUNDLE_ID}</string>
+</dict>
+</plist>
+"#,
+                xml(&app_path().to_string_lossy())
+            ),
+        )?;
+    } else if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    Ok(())
 }
 
 pub fn plist(spec: &ServiceSpec) -> String {
@@ -465,6 +572,10 @@ mod tests {
             allow_any_dest: false,
             init_existing: true,
             paused: false,
+            exclude: vec!["Photos/2019".into(), "*.mov".into()],
+            max_size: Some(1 << 30),
+            direction: "download-only".into(),
+            keep_on_nas: false,
         }
     }
 
@@ -496,6 +607,11 @@ mod tests {
             &["--auth", "own"],
             "service never uses the official session"
         );
+        let joined = args.join(" ");
+        assert!(joined.contains("--exclude Photos/2019 --exclude *.mov"));
+        assert!(joined.contains("--max-size 1073741824"));
+        assert!(joined.contains("--direction download-only"));
+        assert!(!joined.contains("--keep-on-nas"));
     }
 
     #[test]

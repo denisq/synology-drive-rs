@@ -4,6 +4,8 @@
 //! roots, own session only, dry-run validation, delete limits) apply to the app as well. The app
 //! itself only reads: the service registry, each pair's state database (read-only) and its log.
 
+mod tray;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -58,6 +60,60 @@ const DARK: Palette = Palette {
     red: Color32::from_rgb(255, 90, 80),
     gray: Color32::from_rgb(140, 146, 155),
 };
+
+/// System UI font per platform (San Francisco on macOS); egui's bundled fonts stay as fallback
+/// for symbols.
+const SYSTEM_FONTS: &[&str] = &[
+    "/System/Library/Fonts/SFNS.ttf",
+    "/System/Library/Fonts/HelveticaNeue.ttc",
+    "C:\\Windows\\Fonts\\segoeui.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+    "/usr/share/fonts/cantarell/Cantarell-VF.otf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+];
+
+/// Use the platform's UI font and macOS-like sizes instead of egui's defaults.
+fn setup_fonts(ctx: &egui::Context) {
+    if let Some(bytes) = SYSTEM_FONTS.iter().find_map(|p| std::fs::read(p).ok()) {
+        let mut fonts = egui::FontDefinitions::default();
+        let tweak = egui::FontTweak {
+            hinting: Some(false),
+            ..Default::default()
+        };
+        fonts.font_data.insert(
+            "system".into(),
+            Arc::new(egui::FontData::from_owned(bytes).tweak(tweak)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "system".into());
+        ctx.set_fonts(fonts);
+    }
+    ctx.global_style_mut(|style| {
+        use egui::{FontFamily::Monospace, FontFamily::Proportional, FontId, TextStyle};
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::new(13.5, Proportional));
+        style
+            .text_styles
+            .insert(TextStyle::Button, FontId::new(13.5, Proportional));
+        style
+            .text_styles
+            .insert(TextStyle::Small, FontId::new(11.0, Proportional));
+        style
+            .text_styles
+            .insert(TextStyle::Heading, FontId::new(20.0, Proportional));
+        style
+            .text_styles
+            .insert(TextStyle::Monospace, FontId::new(12.0, Monospace));
+    });
+}
 
 fn pal(ui: &egui::Ui) -> &'static Palette {
     if ui.visuals().dark_mode { &DARK } else { &LIGHT }
@@ -129,6 +185,8 @@ struct TaskView {
     last_result: String,
     last_error: String,
     files: u64,
+    /// Newest first: (unix time, `get     a.txt  (…)`).
+    recent: Vec<(u64, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -137,11 +195,13 @@ struct Snapshot {
     tasks: Vec<TaskView>,
 }
 
+type StateRow = (Option<u64>, Option<u64>, String, String, u64, Vec<(u64, String)>);
+
 /// Read a pair's state database without writing to it.
-fn read_state(local: &Path) -> (Option<u64>, Option<u64>, String, String, u64) {
+fn read_state(local: &Path) -> StateRow {
     let db = local.join(".sdrive/state.sqlite");
     let Ok(c) = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return (None, None, String::new(), String::new(), 0);
+        return (None, None, String::new(), String::new(), 0, Vec::new());
     };
     let meta = |k: &str| -> String {
         c.query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| r.get::<_, String>(0))
@@ -150,12 +210,20 @@ fn read_state(local: &Path) -> (Option<u64>, Option<u64>, String, String, u64) {
     let files: i64 = c
         .query_row("SELECT count(*) FROM files WHERE is_dir = 0", [], |r| r.get(0))
         .unwrap_or(0);
+    let recent = c
+        .prepare("SELECT ts, line FROM recent ORDER BY rowid DESC LIMIT 20")
+        .and_then(|mut st| {
+            st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap_or_default();
     (
         meta("last_check").parse().ok(),
         meta("last_sync").parse().ok(),
         meta("last_result"),
         meta("last_error"),
         files as u64,
+        recent,
     )
 }
 
@@ -166,7 +234,7 @@ fn load_snapshot() -> Snapshot {
         let AgentState {
             loaded, running, pid, ..
         } = service::state(&spec.label);
-        let (last_check, last_sync, last_result, last_error, files) = read_state(&spec.local);
+        let (last_check, last_sync, last_result, last_error, files, recent) = read_state(&spec.local);
         tasks.push(TaskView {
             spec: Some(spec),
             running,
@@ -177,9 +245,30 @@ fn load_snapshot() -> Snapshot {
             last_result,
             last_error,
             files,
+            recent,
         });
     }
     Snapshot { account, tasks }
+}
+
+/// "Download only · skips /Photos, *.mov · files up to 1.0G" for a task card.
+fn task_rules(s: &ServiceSpec) -> String {
+    let mut parts = Vec::new();
+    match s.direction.as_str() {
+        "download-only" => parts.push("Download only".to_owned()),
+        "upload-only" => parts.push("Upload only".to_owned()),
+        _ => {}
+    }
+    if !s.exclude.is_empty() {
+        parts.push(format!("skips {}", s.exclude.join(", ")));
+    }
+    if let Some(m) = s.max_size {
+        parts.push(format!("files up to {}", fmt::size(m)));
+    }
+    if s.keep_on_nas {
+        parts.push("local deletes kept on NAS".into());
+    }
+    parts.join("  ·  ")
 }
 
 fn now() -> u64 {
@@ -280,6 +369,14 @@ enum Conflict {
 }
 
 impl Conflict {
+    fn from_arg(s: &str) -> Self {
+        match s {
+            "newer" => Self::Newer,
+            "server" => Self::Server,
+            "local" => Self::Local,
+            _ => Self::KeepBoth,
+        }
+    }
     fn arg(self) -> &'static str {
         match self {
             Self::KeepBoth => "keep-both",
@@ -298,14 +395,120 @@ impl Conflict {
     }
 }
 
+use synology_drive_rs::sync::Direction;
+
+fn direction_label(d: Direction) -> &'static str {
+    match d {
+        Direction::TwoWay => "Two-way (recommended)",
+        Direction::DownloadOnly => "Download only: NAS → this Mac",
+        Direction::UploadOnly => "Upload only: this Mac → NAS",
+    }
+}
+
+fn direction_arg(d: Direction) -> &'static str {
+    match d {
+        Direction::TwoWay => "two-way",
+        Direction::DownloadOnly => "download-only",
+        Direction::UploadOnly => "upload-only",
+    }
+}
+
+/// The "new sync task" form, also used to change an existing task's options.
 struct AddForm {
+    /// Changing an installed task (folders fixed).
+    editing: bool,
     local: String,
     remote: String,
     conflict: Conflict,
     merge_existing: bool,
     outside_test_root: bool,
+    direction: Direction,
+    keep_on_nas: bool,
+    max_size: String,
+    /// Extra `--exclude` patterns, one per line.
+    patterns: String,
+    /// Top-level NAS folders left out (`--exclude /<name>`).
+    unchecked: std::collections::BTreeSet<String>,
+    /// `sdrive --json ls <remote>` result, then the parsed folder names.
+    listing: Shared<Option<Result<String, String>>>,
+    folders: Option<Result<Vec<String>, String>>,
+    listing_running: bool,
     result: Shared<Option<Result<String, String>>>,
     running: bool,
+}
+
+impl AddForm {
+    fn new(spec: Option<&ServiceSpec>) -> Self {
+        let mut f = Self {
+            editing: spec.is_some(),
+            local: format!("{}/SynologyDriveTest/", std::env::var("HOME").unwrap_or_default()),
+            remote: "home/sdrive-test".into(),
+            conflict: Conflict::KeepBoth,
+            merge_existing: false,
+            outside_test_root: false,
+            direction: Direction::TwoWay,
+            keep_on_nas: false,
+            max_size: String::new(),
+            patterns: String::new(),
+            unchecked: Default::default(),
+            listing: Arc::new(Mutex::new(None)),
+            folders: None,
+            listing_running: false,
+            result: Arc::new(Mutex::new(None)),
+            running: false,
+        };
+        if let Some(s) = spec {
+            f.local = s.local.display().to_string();
+            f.remote = synology_drive_rs::paths::display(&s.remote);
+            f.conflict = Conflict::from_arg(&s.conflict);
+            f.outside_test_root = s.allow_any_dest;
+            f.direction = match s.direction.as_str() {
+                "download-only" => Direction::DownloadOnly,
+                "upload-only" => Direction::UploadOnly,
+                _ => Direction::TwoWay,
+            };
+            f.keep_on_nas = s.keep_on_nas;
+            f.max_size = s.max_size.map(fmt::size).unwrap_or_default();
+            let mut patterns = Vec::new();
+            for e in &s.exclude {
+                match e.strip_prefix('/') {
+                    Some(name) if !name.contains('/') && !name.contains(['*', '?']) => {
+                        f.unchecked.insert(name.to_owned());
+                    }
+                    _ => patterns.push(e.clone()),
+                }
+            }
+            f.patterns = patterns.join("\n");
+        }
+        f
+    }
+
+    /// `--exclude …`, `--max-size …`, `--direction …`, `--keep-on-nas`.
+    fn filter_args(&self) -> Result<Vec<String>, String> {
+        let mut a = Vec::new();
+        for name in &self.unchecked {
+            a.push("--exclude".into());
+            a.push(format!("/{name}"));
+        }
+        for line in self.patterns.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            a.push("--exclude".into());
+            a.push(line.to_owned());
+        }
+        let size = self.max_size.trim();
+        if !size.is_empty() {
+            let bytes = synology_drive_rs::sync::parse_size(size)?;
+            a.push("--max-size".into());
+            a.push(bytes.to_string());
+        }
+        if self.direction != Direction::TwoWay {
+            a.push("--direction".into());
+            a.push(direction_arg(self.direction).into());
+        }
+        if self.keep_on_nas {
+            a.push("--keep-on-nas".into());
+        }
+        Ok(a)
+    }
 }
 
 struct LoginForm {
@@ -331,11 +534,14 @@ struct App {
     official_running: bool,
     action: Shared<Option<Result<String, String>>>,
     toast: Option<(String, bool, Instant)>,
+    tray: Option<tray::Tray>,
+    quitting: bool,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let ctx = &cc.egui_ctx;
+        setup_fonts(ctx);
         ctx.set_visuals_of(Theme::Light, visuals(&LIGHT, false));
         ctx.set_visuals_of(Theme::Dark, visuals(&DARK, true));
         ctx.global_style_mut(|s| {
@@ -399,21 +605,19 @@ impl App {
             official_running: false,
             action: Arc::new(Mutex::new(None)),
             toast: None,
+            tray: if std::env::var_os("SDRIVE_NO_TRAY").is_some() {
+                None
+            } else {
+                tray::Tray::new(ctx)
+            },
+            quitting: false,
         };
         if start == "official" {
             app.official_running = true;
             spawn_cli(vec!["status".into()], None, app.official.clone(), ctx.clone());
         }
         if start == "add" {
-            app.add = Some(AddForm {
-                local: format!("{}/SynologyDriveTest/", std::env::var("HOME").unwrap_or_default()),
-                remote: "/mydrive/sdrive-test".into(),
-                conflict: Conflict::KeepBoth,
-                merge_existing: false,
-                outside_test_root: false,
-                result: Arc::new(Mutex::new(None)),
-                running: false,
-            });
+            app.add = Some(AddForm::new(None));
         }
         app
     }
@@ -475,15 +679,7 @@ impl App {
             ui.heading(RichText::new("Sync tasks").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.add(primary("+ New sync task")).clicked() {
-                    self.add = Some(AddForm {
-                        local: format!("{}/SynologyDriveTest/", std::env::var("HOME").unwrap_or_default()),
-                        remote: "/mydrive/sdrive-test".into(),
-                        conflict: Conflict::KeepBoth,
-                        merge_existing: false,
-                        outside_test_root: false,
-                        result: Arc::new(Mutex::new(None)),
-                        running: false,
-                    });
+                    self.add = Some(AddForm::new(None));
                 }
             });
         });
@@ -550,8 +746,14 @@ impl App {
                             ui.label(spec.local.display().to_string());
                             ui.end_row();
                             ui.label(RichText::new("NAS").color(p.text2));
-                            ui.label(&spec.remote);
+                            ui.label(synology_drive_rs::paths::display(&spec.remote));
                             ui.end_row();
+                            let rules = task_rules(spec);
+                            if !rules.is_empty() {
+                                ui.label(RichText::new("Options").color(p.text2));
+                                ui.label(rules);
+                                ui.end_row();
+                            }
                             ui.label(RichText::new("Last sync").color(p.text2));
                             ui.label(format!("{}  ·  {}", ago(t.last_sync), short_result(&t.last_result)));
                             ui.end_row();
@@ -570,7 +772,7 @@ impl App {
                     let local = spec.local.display().to_string();
                     ui.horizontal(|ui| {
                         if !spec.paused && ui.button("⟳ Sync now").clicked() {
-                            self.act(&ctx, vec!["service".into(), "restart".into(), local.clone()]);
+                            self.act(&ctx, vec!["service".into(), "sync".into(), local.clone()]);
                         }
                         if spec.paused {
                             if ui.button("▶ Resume").clicked() {
@@ -581,6 +783,9 @@ impl App {
                         }
                         if ui.button("📂 Open folder").clicked() {
                             let _ = Command::new("open").arg(&spec.local).spawn();
+                        }
+                        if ui.button("⚙ Options…").clicked() {
+                            self.add = Some(AddForm::new(Some(spec)));
                         }
                         if ui.button("☰ Log").clicked() {
                             self.activity_label = Some(spec.label.clone());
@@ -627,7 +832,13 @@ impl App {
                 .iter()
                 .filter_map(|t| t.spec.as_ref())
                 .find(|s| s.label == label)
-                .map(|s| format!("{}  ↔  {}", s.local.display(), s.remote))
+                .map(|s| {
+                    format!(
+                        "{}  ↔  {}",
+                        s.local.display(),
+                        synology_drive_rs::paths::display(&s.remote)
+                    )
+                })
                 .unwrap_or_default()
         };
         egui::ComboBox::from_id_salt("activity_task")
@@ -788,27 +999,58 @@ impl App {
     fn add_dialog(&mut self, ctx: &egui::Context) {
         let Some(f) = &mut self.add else { return };
         let mut close = false;
+        // Folder list from the NAS (for selective sync).
+        if f.listing_running
+            && let Some(r) = f.listing.lock().unwrap().take()
+        {
+            f.listing_running = false;
+            f.folders = Some(r.and_then(|text| {
+                let v: serde_json::Value =
+                    serde_json::from_str(text.trim()).map_err(|e| format!("unexpected listing: {e}"))?;
+                Ok(v.as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter(|e| e["file_type"] == "dir")
+                            .filter_map(|e| e["name"].as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default())
+            }));
+        }
         let m = egui::Modal::new(egui::Id::unique("add_task"))
             .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(20)).corner_radius(12))
             .show(ctx, |ui| {
                 let p = pal(ui);
-                ui.set_width(560.0);
-                ui.heading("New sync task");
+                ui.set_width(600.0);
+                ui.heading(if f.editing { "Sync task options" } else { "New sync task" });
                 ui.label(RichText::new("Keeps a folder on this Mac and a folder on your NAS identical, in the background.").color(p.text2));
                 ui.add_space(8.0);
+                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 220.0).show(ui, |ui| {
                 egui::Grid::new("add_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     ui.label("Folder on this Mac");
-                    ui.horizontal(|ui| {
-                        ui.add(egui::TextEdit::singleline(&mut f.local).desired_width(330.0));
-                        if ui.button("Choose…").clicked()
-                            && let Some(d) = rfd::FileDialog::new().set_title("Folder to sync").pick_folder()
-                        {
-                            f.local = d.display().to_string();
-                        }
+                    ui.add_enabled_ui(!f.editing, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::TextEdit::singleline(&mut f.local).desired_width(330.0));
+                            if ui.button("Choose…").clicked()
+                                && let Some(d) = rfd::FileDialog::new().set_title("Folder to sync").pick_folder()
+                            {
+                                f.local = d.display().to_string();
+                            }
+                        });
                     });
                     ui.end_row();
                     ui.label("Folder on the NAS");
-                    ui.add(egui::TextEdit::singleline(&mut f.remote).hint_text("/mydrive/… or /team-folders/<name>/…").desired_width(330.0));
+                    ui.add_enabled(
+                        !f.editing,
+                        egui::TextEdit::singleline(&mut f.remote).hint_text("home/… or <team folder>/…").desired_width(330.0),
+                    );
+                    ui.end_row();
+                    ui.label("Sync direction");
+                    egui::ComboBox::from_id_salt("direction").width(330.0).selected_text(direction_label(f.direction)).show_ui(ui, |ui| {
+                        for d in [Direction::TwoWay, Direction::DownloadOnly, Direction::UploadOnly] {
+                            ui.selectable_value(&mut f.direction, d, direction_label(d));
+                        }
+                    });
                     ui.end_row();
                     ui.label("If both sides change a file");
                     egui::ComboBox::from_id_salt("conflict").width(330.0).selected_text(f.conflict.label()).show_ui(ui, |ui| {
@@ -817,13 +1059,70 @@ impl App {
                         }
                     });
                     ui.end_row();
+                    ui.label("Skip files larger than");
+                    ui.add(egui::TextEdit::singleline(&mut f.max_size).hint_text("no limit (e.g. 500M, 2G)").desired_width(160.0));
+                    ui.end_row();
                 });
-                ui.checkbox(&mut f.merge_existing, "The Mac folder already contains files (merge them; the first sync never deletes)");
+                ui.add_space(6.0);
+                ui.label(RichText::new("Folders to sync").strong());
+                match &f.folders {
+                    None => {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("All folders are synced.").color(p.text2));
+                            let label = if f.listing_running { "Loading…" } else { "Choose folders…" };
+                            if ui.add_enabled(!f.listing_running && !f.remote.trim().is_empty(), egui::Button::new(label)).clicked() {
+                                f.listing_running = true;
+                                spawn_cli(
+                                    vec!["--json".into(), "ls".into(), f.remote.trim().to_owned()],
+                                    None,
+                                    f.listing.clone(),
+                                    ctx.clone(),
+                                );
+                            }
+                        });
+                        if !f.unchecked.is_empty() {
+                            ui.label(format!("Left out: {}", f.unchecked.iter().cloned().collect::<Vec<_>>().join(", ")));
+                        }
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(format!("cannot list the NAS folder: {e}")).color(p.red));
+                    }
+                    Some(Ok(names)) if names.is_empty() => {
+                        ui.label(RichText::new("The NAS folder has no subfolders (yet).").color(p.text2));
+                    }
+                    Some(Ok(names)) => {
+                        egui::Frame::new().fill(p.content).corner_radius(8).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt("folders").max_height(160.0).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for n in names {
+                                    let mut on = !f.unchecked.contains(n);
+                                    if ui.checkbox(&mut on, format!("📁 {n}")).changed() {
+                                        if on {
+                                            f.unchecked.remove(n);
+                                        } else {
+                                            f.unchecked.insert(n.clone());
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                        ui.label(RichText::new("Files directly in the folder are always synced. Unticking a folder leaves it alone on both sides; nothing is deleted.").size(11.5).color(p.text2));
+                    }
+                }
+                ui.add_space(4.0);
+                ui.label("Also skip (one per line: a name like *.mov or node_modules, or a path like /Photos/2019)");
+                ui.add(egui::TextEdit::multiline(&mut f.patterns).desired_rows(2).desired_width(f32::INFINITY));
+                ui.add_space(4.0);
+                ui.checkbox(&mut f.keep_on_nas, "Keep files on the NAS when I delete them on this Mac");
+                if !f.editing {
+                    ui.checkbox(&mut f.merge_existing, "The Mac folder already contains files (merge them; the first sync never deletes)");
+                }
                 ui.checkbox(&mut f.outside_test_root, "Allow a folder outside ~/SynologyDriveTest");
                 ui.label(RichText::new(
                     "sdrive only writes inside the NAS folder you choose here. Deletions go to the Mac's .trash folder or the \
                      Drive recycle bin, and a run that would delete more than 20 items is refused.",
                 ).size(11.5).color(p.text2));
+                });
                 ui.add_space(8.0);
                 if f.running && let Some(r) = f.result.lock().unwrap().clone() {
                     f.running = false;
@@ -835,27 +1134,34 @@ impl App {
                     ui.label(RichText::new(e).color(p.red));
                 }
                 ui.horizontal(|ui| {
-                    let ok = !f.local.trim().is_empty() && f.remote.trim().starts_with('/') && !f.running;
-                    if ui.add_enabled(ok, primary(if f.running { "Checking and starting…" } else { "Create" })).clicked() {
-                        let remote = f.remote.trim().trim_end_matches('/').to_owned();
-                        let mut args = vec![
-                            "--write-root".into(),
-                            remote.clone(),
-                            "service".into(),
-                            "install".into(),
-                            f.local.trim().to_owned(),
-                            remote,
-                            "--conflict".into(),
-                            f.conflict.arg().into(),
-                        ];
-                        if f.merge_existing {
-                            args.push("--init-existing".into());
+                    let ok = !f.local.trim().is_empty() && !f.remote.trim().is_empty() && !f.running;
+                    let verb = if f.editing { "Save" } else { "Create" };
+                    if ui.add_enabled(ok, primary(if f.running { "Checking and starting…" } else { verb })).clicked() {
+                        match f.filter_args() {
+                            Err(e) => *f.result.lock().unwrap() = Some(Err(e)),
+                            Ok(filters) => {
+                                let remote = f.remote.trim().trim_end_matches('/').to_owned();
+                                let mut args = vec![
+                                    "--write-root".into(),
+                                    remote.clone(),
+                                    "service".into(),
+                                    "install".into(),
+                                    f.local.trim().to_owned(),
+                                    remote,
+                                    "--conflict".into(),
+                                    f.conflict.arg().into(),
+                                ];
+                                if f.merge_existing {
+                                    args.push("--init-existing".into());
+                                }
+                                if f.outside_test_root {
+                                    args.push("--allow-any-dest".into());
+                                }
+                                args.extend(filters);
+                                f.running = true;
+                                spawn_cli(args, None, f.result.clone(), ctx.clone());
+                            }
                         }
-                        if f.outside_test_root {
-                            args.push("--allow-any-dest".into());
-                        }
-                        f.running = true;
-                        spawn_cli(args, None, f.result.clone(), ctx.clone());
                     }
                     if ui.button("Cancel").clicked() {
                         close = true;
@@ -864,7 +1170,12 @@ impl App {
             });
         if close || (m.should_close() && !f.running) {
             if f.result.lock().unwrap().as_ref().is_some_and(Result::is_ok) {
-                self.toast = Some(("Sync task created and started".into(), false, Instant::now()));
+                let msg = if f.editing {
+                    "Options saved; the task restarted"
+                } else {
+                    "Sync task created and started"
+                };
+                self.toast = Some((msg.into(), false, Instant::now()));
             }
             self.add = None;
         }
@@ -883,7 +1194,7 @@ impl App {
                 ui.label(format!(
                     "The background sync between {} and {} stops. Files stay where they are, on this Mac and on the NAS.",
                     spec.local.display(),
-                    spec.remote
+                    synology_drive_rs::paths::display(&spec.remote)
                 ));
                 ui.horizontal(|ui| {
                     if ui.add(egui::Button::new(RichText::new("Remove").color(Color32::WHITE)).fill(LIGHT.red)).clicked() {
@@ -901,9 +1212,77 @@ impl App {
     }
 }
 
+impl App {
+    fn tray_action(&mut self, ctx: &egui::Context, a: tray::TrayAction) {
+        use tray::TrayAction as T;
+        let specs: Vec<ServiceSpec> = self
+            .snap
+            .lock()
+            .unwrap()
+            .tasks
+            .iter()
+            .filter_map(|t| t.spec.clone())
+            .collect();
+        let each = |verb: &str, want_paused: bool| -> Vec<Vec<String>> {
+            specs
+                .iter()
+                .filter(|s| s.paused == want_paused)
+                .map(|s| vec!["service".into(), verb.into(), s.local.display().to_string()])
+                .collect()
+        };
+        let runs = match a {
+            T::Open => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                Vec::new()
+            }
+            T::SyncAll => each("sync", false),
+            T::PauseAll => each("pause", false),
+            T::ResumeAll => each("resume", true),
+            T::OpenFolder(p) => {
+                let _ = Command::new("open").arg(p).spawn();
+                Vec::new()
+            }
+            T::Quit => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                Vec::new()
+            }
+        };
+        if !runs.is_empty() {
+            let slot = self.action.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let mut last = Ok(String::new());
+                for args in runs {
+                    last = run_cli(&args, None);
+                }
+                *slot.lock().unwrap() = Some(last);
+                ctx.request_repaint();
+            });
+        }
+    }
+}
+
 impl eframe::App for App {
+    /// Runs before every frame and, while the window is hidden, on each repaint request (the
+    /// 2 s refresh and menu clicks), so the menu-bar icon stays live with no window open.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let Some(t) = self.tray.as_mut() else { return };
+        let snap = self.snap.lock().unwrap().clone();
+        t.update(&snap);
+        for a in t.poll() {
+            self.tray_action(ctx, a);
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Closing the window keeps the app in the menu bar; "Quit" in its menu really quits.
+        if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         ctx.request_repaint_after(Duration::from_secs(2));
         if let Some(r) = self.action.lock().unwrap().take() {
             self.toast = Some(match r {
@@ -954,7 +1333,10 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_title("sdrive")
             .with_inner_size([980.0, 640.0])
-            .with_min_inner_size([760.0, 480.0]),
+            .with_min_inner_size([760.0, 480.0])
+            .with_icon(Arc::new(
+                eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon_256.png")).unwrap_or_default(),
+            )),
         ..Default::default()
     };
     if let Err(e) = eframe::run_native("sdrive", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {

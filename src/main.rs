@@ -40,7 +40,7 @@ struct Cli {
     auth: AuthSource,
     /// Drive folder(s) where write commands may change things (repeatable). Writes anywhere else
     /// are refused before anything is sent.
-    #[arg(long = "write-root", global = true, default_value = "/mydrive/sdrive-test")]
+    #[arg(long = "write-root", global = true, default_value = "home/sdrive-test")]
     write_roots: Vec<String>,
     #[command(subcommand)]
     cmd: Cmd,
@@ -57,7 +57,8 @@ enum AuthSource {
 enum Cmd {
     /// Log in with your DSM account; the session token goes to the OS keychain (never the password).
     Login {
-        /// NAS address (IP or host name). Defaults to the official client's server.
+        /// NAS address: IP, host name, or QuickConnect ID (e.g. `mynas`). Defaults to the official
+        /// client's server.
         #[arg(long)]
         host: Option<String>,
         #[arg(long, default_value_t = 6690)]
@@ -81,7 +82,7 @@ enum Cmd {
     Info,
     /// List a folder.
     Ls {
-        #[arg(default_value = "/mydrive")]
+        #[arg(default_value = "home")]
         path: String,
         /// Long format: type, size, modification time (UTC), sync id.
         #[arg(short, long)]
@@ -98,7 +99,7 @@ enum Cmd {
         #[arg(long, default_value = "official")]
         since: String,
         /// Limit to a subtree.
-        #[arg(long, default_value = "/mydrive/")]
+        #[arg(long, default_value = "home")]
         path: String,
         /// Stop after this many events.
         #[arg(long, default_value_t = 10_000)]
@@ -177,6 +178,13 @@ enum Cmd {
         /// First sync of a folder that already holds files (merged; a first run never deletes).
         #[arg(long)]
         init_existing: bool,
+        #[command(flatten)]
+        filter: FilterArgs,
+    },
+    /// Install ~/Applications/sdrive.app: the menu-bar app plus the background agent (macOS).
+    App {
+        #[command(subcommand)]
+        cmd: AppCmd,
     },
     /// Run `sync --watch` in the background for a folder pair (launchd agent on macOS).
     Service {
@@ -232,6 +240,53 @@ enum Cmd {
     },
 }
 
+/// Selective sync (shared by `sync` and `service install`).
+#[derive(clap::Args, Clone, Default)]
+struct FilterArgs {
+    /// Skip a path from the task root (`/Photos`, `Photos/2019`) or a name at any depth
+    /// (`*.mov`, `node_modules`). Repeat for more. Skipped items are left alone on both sides.
+    #[arg(long = "exclude", value_name = "PATH|PATTERN")]
+    exclude: Vec<String>,
+    /// Skip files larger than this (e.g. 500M, 2G).
+    #[arg(long, value_name = "SIZE", value_parser = synology_drive_rs::sync::parse_size)]
+    max_size: Option<u64>,
+    /// Which way changes flow.
+    #[arg(long, value_enum, default_value_t = synology_drive_rs::sync::Direction::TwoWay)]
+    direction: synology_drive_rs::sync::Direction,
+    /// Keep files on the NAS when they are deleted on this computer.
+    #[arg(long)]
+    keep_on_nas: bool,
+}
+
+impl FilterArgs {
+    fn filter(&self) -> synology_drive_rs::sync::Filter {
+        synology_drive_rs::sync::Filter {
+            exclude: self
+                .exclude
+                .iter()
+                .map(|e| e.trim().trim_end_matches('/').to_owned())
+                .filter(|e| !e.is_empty())
+                .collect(),
+            max_size: self.max_size,
+            direction: self.direction,
+            keep_remote: self.keep_on_nas,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum AppCmd {
+    /// Build or refresh ~/Applications/sdrive.app from this sdrive and the sdrive-ui next to it.
+    Install {
+        /// Open the menu-bar app when you log in.
+        #[arg(long, conflicts_with = "no_open_at_login")]
+        open_at_login: bool,
+        /// Stop opening the menu-bar app at login.
+        #[arg(long)]
+        no_open_at_login: bool,
+    },
+}
+
 #[derive(Subcommand)]
 enum ServiceCmd {
     /// Install and start a background sync for LOCAL <-> REMOTE (restarts at login and on crash).
@@ -254,6 +309,8 @@ enum ServiceCmd {
         /// The local folder already holds files: merge them on the first sync (never deletes).
         #[arg(long)]
         init_existing: bool,
+        #[command(flatten)]
+        filter: FilterArgs,
     },
     /// Show installed background syncs with their state and last result.
     List,
@@ -263,6 +320,8 @@ enum ServiceCmd {
     Resume { local: std::path::PathBuf },
     /// Restart a background sync now (it runs a full pass at once).
     Restart { local: std::path::PathBuf },
+    /// Ask a running background sync for a full pass now, without restarting it.
+    Sync { local: std::path::PathBuf },
     /// Show the last log lines of a background sync.
     Logs {
         local: std::path::PathBuf,
@@ -317,7 +376,6 @@ fn main() {
     std::process::exit(code);
 }
 
-/// `foo` → `/mydrive/foo`; `/mydrive/x/` → `/mydrive/x`; team folders unchanged.
 /// `/team-folders/photo/2020` → `/team-folders/photo`; anything else → `/mydrive`.
 /// Event paths from the server are relative to this root.
 fn view_root(p: &str) -> String {
@@ -327,7 +385,9 @@ fn view_root(p: &str) -> String {
     }
 }
 
+/// Turn view-relative event paths into what people see (`home/...`, `photo/...`).
 fn absolutize(events: &mut [Event], root: &str) {
+    let root = shown(root);
     for e in events {
         e.path = format!("{root}{}", e.path);
         if let Some(t) = &mut e.to {
@@ -336,19 +396,14 @@ fn absolutize(events: &mut [Event], root: &str) {
     }
 }
 
+/// User path (`home/Documents`, `photo/2020`, or the protocol forms) -> protocol path.
 fn drive_path(p: &str) -> String {
-    let p = p.trim();
-    let full = if p.starts_with("/mydrive") || p.starts_with("/team-folders/") {
-        p.to_owned()
-    } else {
-        format!("/mydrive/{}", p.trim_start_matches('/'))
-    };
-    let t = full.trim_end_matches('/');
-    if t == "/mydrive" {
-        "/mydrive/".to_owned()
-    } else {
-        t.to_owned()
-    }
+    synology_drive_rs::paths::to_drive(p)
+}
+
+/// Protocol path -> what people see (`home/...`, `<team folder>/...`).
+fn shown(p: &str) -> String {
+    synology_drive_rs::paths::display(p)
 }
 
 struct Session {
@@ -368,13 +423,16 @@ fn connect_as(cli: &Cli, auth: AuthSource) -> Result<Session> {
             && let Some(token) = profile::load_token(&p.account())?
         {
             let pin = channel::parse_colon_hex(&p.cert_signature).context("bad cert pin in profile")?;
+            // SDRIVE_FIRST_HOST (debugging): try this address first instead of the saved one.
+            let first_host = std::env::var("SDRIVE_FIRST_HOST").unwrap_or_else(|_| p.host.clone());
             let mut client = Client::open(ConnectOptions {
-                host: p.host.clone(),
+                host: first_host,
                 port: p.port,
                 trust: TlsTrust::PinnedSignature(pin),
                 device_uuid: p.device_uuid.clone(),
                 timeout,
                 trace: cli.trace,
+                quickconnect: p.quickconnect.clone().or_else(official_quickconnect_id),
             })?;
             client.use_session(token, String::new());
             client.own_session = true;
@@ -411,12 +469,19 @@ fn connect_as(cli: &Cli, auth: AuthSource) -> Result<Session> {
         device_uuid: client::new_uuid(),
         timeout,
         trace: cli.trace,
+        quickconnect: Some(c.server_name.clone()).filter(|n| synology_drive_rs::quickconnect::looks_like_id(n)),
     })?;
     client.use_session(c.session.clone(), c.restore_id.clone());
     Ok(Session {
         client,
         source: "official",
     })
+}
+
+/// The official client's QuickConnect ID (its `server_name`), if it has one.
+fn official_quickconnect_id() -> Option<String> {
+    let c = official::Snapshot::take().ok()?.connection().ok()?;
+    Some(c.server_name).filter(|n| synology_drive_rs::quickconnect::looks_like_id(n))
 }
 
 /// Writes only ever use this CLI's own session (never the official client's), with the guard set.
@@ -547,6 +612,7 @@ fn run(cli: &Cli) -> Result<i32> {
             settle,
             allow_any_dest,
             init_existing,
+            filter,
         } => two_way(
             cli,
             local,
@@ -560,9 +626,11 @@ fn run(cli: &Cli) -> Result<i32> {
                 settle: *settle,
                 allow_any_dest: *allow_any_dest,
                 init_existing: *init_existing,
+                filter: filter.filter(),
             },
         ),
         Cmd::Service { cmd } => service_cmd(cli, cmd),
+        Cmd::App { cmd } => app_cmd(cmd),
         Cmd::Mkdir { path } => {
             let mut c = connect_for_writes(cli)?;
             let p = drive_path(path);
@@ -678,20 +746,35 @@ fn login(
     let user = user
         .or_else(|| official.as_ref().map(|c| c.username.clone()))
         .context("--user is required")?;
+    // The pin identifies the NAS itself, whatever route (LAN, DDNS, QuickConnect) reaches it.
     let official_pin = official
         .as_ref()
-        .filter(|c| c.server_ip == host || c.host_name == host)
         .and_then(|c| channel::parse_colon_hex(&c.ssl_signature));
+    // A bare name (no dots) is a QuickConnect ID: look up the routes to the NAS.
+    let quickconnect = if synology_drive_rs::quickconnect::looks_like_id(&host) {
+        Some(host.trim_start_matches("qc:").to_owned())
+    } else {
+        official
+            .as_ref()
+            .map(|c| c.server_name.clone())
+            .filter(|n| synology_drive_rs::quickconnect::looks_like_id(n))
+    };
 
     let uuid = client::new_uuid();
     let mut client = Client::open(ConnectOptions {
-        host: host.clone(),
+        host: if quickconnect.as_deref() == Some(host.trim_start_matches("qc:")) {
+            String::new()
+        } else {
+            host.clone()
+        },
         port,
         trust: TlsTrust::Insecure, // checked right below, before any secret is sent
         device_uuid: uuid.clone(),
         timeout: Duration::from_secs(30),
         trace: cli.trace,
+        quickconnect: quickconnect.clone(),
     })?;
+    eprintln!("connected via {}", client.route());
     let sig = client.peer_cert_signature().to_vec();
     let short = channel::to_colon_hex(&sig[..sig.len().min(16)]);
     if official_pin.as_deref() == Some(sig.as_slice()) {
@@ -721,12 +804,17 @@ fn login(
     };
     let token = client.login(&user, &password, otp.as_deref())?;
     drop(password);
+    let (host, port) = match client.route().rsplit_once(':') {
+        Some((h, p)) => (h.to_owned(), p.parse().unwrap_or(port)),
+        None => (host, port),
+    };
     let p = profile::Profile {
         host,
         port,
         username: user,
         device_uuid: uuid,
         cert_signature: channel::to_colon_hex(&sig),
+        quickconnect,
     };
     profile::store_token(&p.account(), &token)?;
     let path = p.save()?;
@@ -772,11 +860,11 @@ fn info(cli: &Cli) -> Result<i32> {
             ""
         }
     );
-    println!("session     {}", s.source);
-    println!("my drive    /mydrive/  (journal head: sync_id {head})");
+    println!("session     {} (via {})", s.source, s.client.route());
+    println!("home        home  (My Drive; journal head: sync_id {head})");
     for v in &views {
         println!(
-            "team folder /team-folders/{}/  (view {}{})",
+            "team folder {}  (view {}{})",
             v.name,
             v.view_id,
             if v.can_sync { "" } else { ", sync disabled" }
@@ -948,7 +1036,7 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
             .iter()
             .map(|(sess, base, head, pending, fp_lag, in_sync)| {
                 json!({
-                    "task": sess.name, "remote": base, "local_folder": sess.sync_folder,
+                    "task": sess.name, "remote": shown(base), "local_folder": sess.sync_folder,
                     "mode": if sess.file_provider { "file_provider" } else { "classic" },
                     "server_head": head,
                     "daemon_cursor": sess.local.daemon_sync_id,
@@ -983,7 +1071,7 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
     );
     for (sess, base, head, pending, fp_lag, in_sync) in &reports {
         println!();
-        println!("Task \"{}\"  {}  ->  {}", sess.name, base, sess.sync_folder);
+        println!("Task \"{}\"  {}  ->  {}", sess.name, shown(base), sess.sync_folder);
         println!(
             "  mode                 {}",
             if sess.file_provider {
@@ -1163,7 +1251,7 @@ fn pull(cli: &Cli, o: &PullOpts) -> Result<i32> {
     let root = s
         .client
         .stat(&remote)
-        .with_context(|| format!("cannot open {remote} on the server"))?;
+        .with_context(|| format!("cannot open {} on the NAS", shown(&remote)))?;
     if client::Node::from(&root).file_type != "dir" {
         bail!("{remote} is not a folder (pull mirrors folders)");
     }
@@ -1207,7 +1295,8 @@ fn pull(cli: &Cli, o: &PullOpts) -> Result<i32> {
         } else {
             print_plan(&plan);
             eprintln!(
-                "plan for {remote} -> {}: {} file(s) to download ({}), {} folder(s) to create, {} to move to .trash, {} unchanged",
+                "plan for {} -> {}: {} file(s) to download ({}), {} folder(s) to create, {} to move to .trash, {} unchanged",
+                shown(&remote),
                 dest.display(),
                 plan.download_files,
                 fmt::size(plan.download_bytes),
@@ -1405,7 +1494,8 @@ fn verify(cli: &Cli, local: &std::path::Path) -> Result<i32> {
             println!("MISSING  {m}");
         }
         println!(
-            "{remote}: server has {files} file(s) and {} folder(s); local copy matches {} file(s) ({}) by size, MD4 and mtime, and {dirs} folder(s); {} different, {} missing",
+            "{}: server has {files} file(s) and {} folder(s); local copy matches {} file(s) ({}) by size, MD4 and mtime, and {dirs} folder(s); {} different, {} missing",
+            shown(&remote),
             tree.len() - files,
             ok.len(),
             fmt::size(bytes),
@@ -1429,6 +1519,7 @@ struct SyncOpts {
     settle: u64,
     allow_any_dest: bool,
     init_existing: bool,
+    filter: synology_drive_rs::sync::Filter,
 }
 
 fn host_tag() -> String {
@@ -1457,6 +1548,47 @@ struct PassResult {
     failed: usize,
 }
 
+fn app_cmd(cmd: &AppCmd) -> Result<i32> {
+    use synology_drive_rs::service;
+    match cmd {
+        AppCmd::Install {
+            open_at_login,
+            no_open_at_login,
+        } => {
+            if !cfg!(target_os = "macos") {
+                bail!("the app bundle is macOS only; run sdrive-ui directly");
+            }
+            let me = std::env::current_exe()?;
+            let exe = service::make_app_bundle(&me)?;
+            let app = service::app_path();
+            let has_ui = exe.with_file_name("sdrive-ui").exists();
+            if *open_at_login {
+                service::set_open_at_login(true)?;
+            } else if *no_open_at_login {
+                service::set_open_at_login(false)?;
+            }
+            eprintln!(
+                "installed {}{}{}",
+                app.display(),
+                if has_ui {
+                    "  (menu-bar app + background agent)"
+                } else {
+                    "  (background agent only: build with --features ui for the menu-bar app)"
+                },
+                if service::login_item_path().exists() {
+                    "; opens at login"
+                } else {
+                    ""
+                }
+            );
+            if has_ui {
+                eprintln!("open it: open -a {}", app.display());
+            }
+            Ok(EXIT_OK)
+        }
+    }
+}
+
 fn ts() -> String {
     format!("{} UTC", fmt::utc(mirror::unix_secs(std::time::SystemTime::now())))
 }
@@ -1475,10 +1607,10 @@ impl SyncCtx {
             Ok(_) => bail!("{remote} is a file, not a folder"),
             Err(e) if mirror::is_gone(&e) => {
                 if o.dry_run {
-                    eprintln!("(would create {remote} on the NAS)");
+                    eprintln!("(would create {} on the NAS)", shown(&remote));
                 } else {
                     client.mkdir(&remote)?;
-                    eprintln!("created {remote} on the NAS");
+                    eprintln!("created {} on the NAS", shown(&remote));
                 }
             }
             Err(e) => return Err(e),
@@ -1529,13 +1661,14 @@ impl SyncCtx {
         let now = mirror::unix_secs(std::time::SystemTime::now());
         let mut skipped = Vec::new();
         let mut unstable = std::collections::BTreeSet::new();
-        let local_tree = if dest.exists() {
+        let mut local_tree = if dest.exists() {
             sync::scan_local(&dest, o.settle, now, &mut skipped, &mut unstable)?
         } else {
             Vec::new()
         };
         let signature = format!(
-            "{head}|{}",
+            "{head}|{}|{}",
+            o.filter.summary(),
             local_tree
                 .iter()
                 .map(|e| format!("{}:{}:{}:{}", e.rel, e.size, e.mtime, e.inode))
@@ -1562,11 +1695,19 @@ impl SyncCtx {
         let remote_tree: Vec<_> = mirror::walk(&mut self.client, &remote, 100_000, &mut Vec::new())?
             .into_iter()
             .filter(|e| !e.rel.split('/').any(sync::ignored))
+            .filter(|e| !o.filter.skips(&e.rel, e.is_dir, e.size))
             .collect();
-        let base = match &db {
+        let mut base = match &db {
             Some(d) => d.all()?,
             None => Default::default(),
         };
+        // Selective sync: excluded items drop out of all three views, so nothing happens to them.
+        base.retain(|rel, r| !o.filter.skips(rel, r.is_dir, r.size));
+        local_tree.retain(|e| !o.filter.skips(&e.rel, e.is_dir, e.size));
+        if !o.filter.is_empty() {
+            let kept: std::collections::HashSet<&str> = local_tree.iter().map(|e| e.rel.as_str()).collect();
+            unstable.retain(|rel| kept.contains(rel.as_str()));
+        }
         let synced_files = base.values().filter(|r| !r.is_dir).count();
         if synced_files > 0 && local_tree.is_empty() {
             bail!(
@@ -1581,7 +1722,8 @@ impl SyncCtx {
             !matches!((le, base.get(rel)), (Some(le), Some(b)) if le.size == b.local_size && le.mtime == b.local_mtime)
         });
         let oracle = sync::content_oracle(&dest);
-        let plan = sync::plan_sync(&remote_tree, &local_tree, &base, o.conflict, &unstable, &oracle);
+        let mut plan = sync::plan_sync(&remote_tree, &local_tree, &base, o.conflict, &unstable, &oracle);
+        plan.actions.retain(|a| o.filter.allows(a));
         let deletes = plan.deletes();
         let real =
             |a: &&sync::SyncAction| !matches!(a, sync::SyncAction::Adopt { .. } | sync::SyncAction::Forget { .. });
@@ -1685,7 +1827,7 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
         return Ok(if r.failed == 0 { EXIT_OK } else { EXIT_ERROR });
     }
     // Supervised loop for --watch and the background service: never exits on an error; it logs,
-    // reconnects and backs off (up to 5 minutes), so a sleeping NAS or a network change heals.
+    // reconnects and backs off (up to 1 minute), so a sleeping NAS or a network change heals fast.
     use synology_drive_rs::watch;
     let poll = Duration::from_secs(o.interval.max(3));
     let mut ctx: Option<SyncCtx> = None;
@@ -1715,10 +1857,10 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
         poll
     };
     eprintln!(
-        "[{}] watching {} <-> {} ({})",
+        "[{}] watching {} <-> {} ({}){}",
         ts(),
         dest.display(),
-        drive_path(remote),
+        shown(&drive_path(remote)),
         if evented {
             format!(
                 "change notifications: FSEvents + server long poll; full re-check every {}s",
@@ -1726,6 +1868,11 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
             )
         } else {
             format!("polling every {}s", interval.as_secs())
+        },
+        if o.filter.is_empty() {
+            String::new()
+        } else {
+            format!("\n  options: {}", o.filter.summary())
         }
     );
     loop {
@@ -1756,7 +1903,7 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
                 }
                 ctx = None;
                 let w = backoff;
-                backoff = (backoff * 2).min(Duration::from_secs(300));
+                backoff = (backoff * 2).min(Duration::from_secs(60));
                 w
             }
         };
@@ -1784,6 +1931,7 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
             binary,
             allow_any_dest,
             init_existing,
+            filter,
         } => {
             let local = absolute(local)?;
             let remote = drive_path(remote);
@@ -1808,6 +1956,7 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
                 settle: 3,
                 allow_any_dest: *allow_any_dest,
                 init_existing: *init_existing,
+                filter: filter.filter(),
             };
             SyncCtx::prepare(cli, &local, &remote, &opts).context("the pair is not ready for a background sync")?;
             // On macOS the agent runs from an app wrapper so it can get the Local Network permission.
@@ -1830,6 +1979,12 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
                 allow_any_dest: *allow_any_dest,
                 init_existing: *init_existing,
                 paused: false,
+                exclude: opts.filter.exclude.clone(),
+                max_size: opts.filter.max_size,
+                direction: clap::ValueEnum::to_possible_value(&opts.filter.direction)
+                    .map(|v| v.get_name().to_owned())
+                    .unwrap_or_default(),
+                keep_on_nas: opts.filter.keep_remote,
             };
             let path = service::install(&spec)?;
             if cfg!(target_os = "macos") {
@@ -1841,7 +1996,7 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
             eprintln!(
                 "installed {} -> {}\n  agent: {}\n  log:   {}\n  check: sdrive service list   stop: sdrive service uninstall {}",
                 local.display(),
-                remote,
+                shown(&remote),
                 path.display(),
                 service::log_path(&spec.label).display(),
                 local.display()
@@ -1866,7 +2021,7 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
                 };
                 let when = |k: &str| meta(k).and_then(|v| v.parse::<u64>().ok()).map(fmt::utc);
                 rows.push(json!({
-                    "label": spec.label, "local": spec.local, "remote": spec.remote,
+                    "label": spec.label, "local": spec.local, "remote": shown(&spec.remote),
                     "running": st.running, "loaded": st.loaded, "pid": st.pid, "last_exit": st.last_exit, "paused": spec.paused,
                     "last_check": when("last_check"), "last_sync": when("last_sync"),
                     "last_result": meta("last_result"), "last_error": meta("last_error"),
@@ -1937,6 +2092,22 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
             eprintln!("{what}: {}", local.display());
             Ok(EXIT_OK)
         }
+        ServiceCmd::Sync { local } => {
+            let local = absolute(local)?;
+            let label = service::label_for(&local);
+            if !service::registry()?.contains_key(&label) {
+                bail!("no background sync installed for {}", local.display());
+            }
+            if service::state(&label).running {
+                // The agent's folder watcher turns this file's change into a full pass.
+                std::fs::write(local.join(".sdrive").join(synology_drive_rs::watch::WAKE_FILE), ts())?;
+                eprintln!("syncing now: {}", local.display());
+            } else {
+                service::restart(&label)?;
+                eprintln!("restarted (syncing now): {}", local.display());
+            }
+            Ok(EXIT_OK)
+        }
         ServiceCmd::Logs { local, lines } => {
             let label = service::label_for(&absolute(local)?);
             println!("{}", service::tail_log(&label, *lines)?);
@@ -1975,8 +2146,9 @@ mod tests {
     fn paths() {
         assert_eq!(drive_path("/mydrive"), "/mydrive/");
         assert_eq!(drive_path("/mydrive/"), "/mydrive/");
-        assert_eq!(drive_path("Documents/"), "/mydrive/Documents");
-        assert_eq!(drive_path("/Documents"), "/mydrive/Documents");
+        assert_eq!(drive_path("home/Documents/"), "/mydrive/Documents");
+        assert_eq!(drive_path("photo/2020"), "/team-folders/photo/2020");
+        assert_eq!(super::shown("/mydrive/Documents"), "home/Documents");
         assert_eq!(drive_path("/team-folders/photo/2020/"), "/team-folders/photo/2020");
         assert_eq!(super::view_root("/team-folders/photo/2020"), "/team-folders/photo");
         assert_eq!(super::view_root("/mydrive/x"), "/mydrive");

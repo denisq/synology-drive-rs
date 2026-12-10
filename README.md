@@ -17,7 +17,7 @@ is blocking the client's File Provider extension. See
 > Synology Inc. It was built with an AI coding assistant by reverse-engineering the protocol of the
 > official Synology Drive Client (8.2.1 for macOS) and testing against one NAS (DSM 7.4, Drive
 > Server 4.0.4). It comes with **no warranty**. Write commands only touch the folder you allow
-> (`--write-root`, default `/mydrive/sdrive-test`), but use them knowingly. Feedback, bug reports and pull requests are very welcome.
+> (`--write-root`, default `home/sdrive-test`), but use them knowingly. Feedback, bug reports and pull requests are very welcome.
 
 ## What works today
 
@@ -25,28 +25,29 @@ is blocking the client's File Provider extension. See
 $ sdrive info
 server      mynas (DS220plus), Drive Server 4.0.4-17894, DSM 7.4-90080
 user        alice (uid 1026), admin
-my drive    /mydrive/  (journal head: sync_id 2971426)
-team folder /team-folders/photo/  (view 5)
+session     own (via 192.0.2.10:6690)
+home        home  (My Drive; journal head: sync_id 2971426)
+team folder photo  (view 5)
 
-$ sdrive ls -l /mydrive
+$ sdrive ls -l home
 d          -  2025-03-08 15:16    2887427  Documents/
 -       4.0K  2026-12-01 22:28    2971422  notes.sh
 
 $ sdrive changes --since 2971419
-  2971422  modify  /mydrive/notes.sh  (4.0K)
-  2971425  remove  /mydrive/old.log
+  2971422  modify  home/notes.sh  (4.0K)
+  2971425  remove  home/old.log
 5 change(s) after sync_id 2971419 (now at 2971426); resume with --since 2971426
 
-$ sdrive pull /mydrive/Books ~/SynologyDriveTest/Books
+$ sdrive pull home/Books ~/SynologyDriveTest/Books
 mkdir   Radical Candor/
 get     Radical Candor/Radical Candor.epub  (4.7M, new)
 done: 4 file(s) downloaded (26M), 4 MD4-verified, 4 folder(s) created, 0 moved to .trash, 0 renamed, 0 failed; cursor 2960654
 
 $ sdrive verify ~/SynologyDriveTest/Books
-/mydrive/Books: server has 4 file(s) and 4 folder(s); local copy matches 4 file(s) (26M) by size, MD4 and mtime, and 4 folder(s); 0 different, 0 missing
+home/Books: server has 4 file(s) and 4 folder(s); local copy matches 4 file(s) (26M) by size, MD4 and mtime, and 4 folder(s); 0 different, 0 missing
 
 $ sdrive status        # is the official client really up to date?
-Task "Home"  /mydrive/  ->  ~/Library/CloudStorage/SynologyDrive-Home/
+Task "Home"  home  ->  ~/Library/CloudStorage/SynologyDrive-Home/
   mode                 On-demand (macOS File Provider)
   server journal head  2971426
   daemon cursor        2971426  (event-db.sqlite)
@@ -58,7 +59,10 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
 
 - `login` / `logout`: password login; the session token goes to the macOS Keychain (or Linux
   Secret Service). Your password is never stored.
-- `info`, `ls`, `stat`: browse My Drive (`/mydrive/...`) and team folders (`/team-folders/<name>/...`).
+- `info`, `ls`, `stat`: browse your home space (`home/...`, "My Drive") and team folders
+  (`<team folder>/...`).
+- **QuickConnect**: `sdrive login --host <QuickConnect ID>` finds the NAS on the LAN or, away from
+  home, through its public address / DDNS on the forwarded port (no relay yet).
 - `changes`: the server's change journal after any `sync_id`, with `--follow`.
 - `status`: compares the official client's local databases with the server's journal and tells you
   what is really pending, including why the tray counter can be stuck.
@@ -70,14 +74,19 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
 - **Two-way sync** (`sync LOCAL REMOTE`, phase 3): three-way merge, renames kept as renames,
   conflicts keep both copies, deletions go to `.trash` / the Drive recycle bin, `--watch`,
   `--dry-run`, mass-delete and empty-folder guards. Writes are confined to `--write-root`
-  (default `/mydrive/sdrive-test`) and need `sdrive login`. Plus `put`, `mkdir`, `mv`, `rm`.
+  (default `home/sdrive-test`) and need `sdrive login`. Plus `put`, `mkdir`, `mv`, `rm`.
+- **Selective sync** per pair: `--exclude` folders or name patterns, `--max-size`, `--direction
+  two-way|download-only|upload-only`, `--keep-on-nas`.
 - **Background service** (`service install LOCAL REMOTE`): a launchd agent that keeps a folder in
   sync, restarts at login and after crashes, and reports its state with `service list`. It reacts
   to changes within seconds: macOS file-system events (FSEvents) for the folder and the server's
-  long poll for the NAS, with a cheap safety re-check every 60 s. `pause`, `resume`, `restart`.
-- **Desktop app** (`sdrive-ui`): sync tasks with live status, *Sync now*, pause/resume, a "New sync
-  task" dialog with a folder picker, the activity log, the official-client diagnosis with a "Copy
-  report" button, and login. Every action goes through the `sdrive` CLI and its safety rules.
+  long poll for the NAS, with a cheap safety re-check every 60 s. `pause`, `resume`, `restart`,
+  `sync` (a full pass now, no restart).
+- **Desktop app** (`sdrive-ui`, installed as `~/Applications/sdrive.app` by `sdrive app install`):
+  a menu-bar icon with the state and the last synced files, sync tasks with live status, *Sync
+  now*, pause/resume, task options (direction, folders to sync, skip patterns, size limit), the
+  activity log, the official-client diagnosis with a "Copy report" button, and login. Every
+  action goes through the `sdrive` CLI and its safety rules.
 - `--json` on every command, exit codes for scripts (see [CLI.md](CLI.md)).
 - Without `sdrive login`, the tool can reuse the official client's session (it copies its database
   and opens the copy read-only). Requests are limited to an allow-list of read actions.
@@ -90,6 +99,7 @@ Needs [Rust](https://rustup.rs) (stable, edition 2024).
 git clone https://github.com/denisq/synology-drive-rs && cd synology-drive-rs
 cargo install --path .                 # the CLI `sdrive`, into ~/.cargo/bin
 cargo install --path . --features ui   # also the desktop app `sdrive-ui`
+sdrive app install                     # macOS: ~/Applications/sdrive.app (menu bar + agent)
 cargo test
 ```
 
@@ -98,9 +108,9 @@ Try it safely, from least to most invasive:
 ```sh
 sdrive status                                   # official client vs. server (read-only)
 sdrive login                                    # your own session (token in the Keychain)
-sdrive info && sdrive ls -l /mydrive            # read-only browsing
-sdrive pull /mydrive/SomeSmallFolder ~/SynologyDriveTest/test --dry-run
-sdrive sync ~/SynologyDriveTest/sync /mydrive/sdrive-test --dry-run   # writes only in /mydrive/sdrive-test
+sdrive info && sdrive ls -l home                # read-only browsing
+sdrive pull home/SomeSmallFolder ~/SynologyDriveTest/test --dry-run
+sdrive sync ~/SynologyDriveTest/sync home/sdrive-test --dry-run   # writes only in home/sdrive-test
 ```
 
 ## Knowledge base

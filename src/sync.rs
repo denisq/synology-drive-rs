@@ -111,6 +111,150 @@ pub fn scan_local(
 // Planner (pure)
 // ---------------------------------------------------------------------------------------------
 
+/// Which way changes flow for a task (the official client's "sync direction").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Direction {
+    /// Both ways.
+    #[default]
+    TwoWay,
+    /// NAS -> this computer only; local changes are never uploaded.
+    DownloadOnly,
+    /// This computer -> NAS only; server changes are never downloaded.
+    UploadOnly,
+}
+
+/// Per-task selective sync: what a task leaves alone, on both sides.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Filter {
+    /// Paths from the task root (`/Photos`, `Photos/2019`) or names matched at any depth
+    /// (`*.mov`, `node_modules`) to skip.
+    pub exclude: Vec<String>,
+    /// Skip files larger than this many bytes.
+    pub max_size: Option<u64>,
+    pub direction: Direction,
+    /// A file deleted locally stays on the NAS (and is not downloaded again unless it changes).
+    pub keep_remote: bool,
+}
+
+/// `*` matches any run of characters (also none), `?` one character; no other syntax.
+fn glob(pat: &str, s: &str) -> bool {
+    let (p, t): (Vec<char>, Vec<char>) = (pat.chars().collect(), s.chars().collect());
+    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+impl Filter {
+    pub fn is_empty(&self) -> bool {
+        *self == Filter::default()
+    }
+
+    /// Is `rel` (or a folder above it) excluded?
+    pub fn excluded(&self, rel: &str) -> bool {
+        self.exclude.iter().any(|pat| {
+            // A leading `/` or any inner `/` anchors the pattern at the task root.
+            let anchored = pat.starts_with('/') || pat.trim_end_matches('/').contains('/');
+            let pat = pat.trim_matches('/');
+            if pat.is_empty() {
+                return false;
+            }
+            if anchored {
+                // A path from the task root: that folder/file and everything below it.
+                if pat.contains(['*', '?']) {
+                    let parts: Vec<&str> = rel.split('/').collect();
+                    (1..=parts.len()).any(|n| glob(pat, &parts[..n].join("/")))
+                } else {
+                    rel == pat || rel.starts_with(&format!("{pat}/"))
+                }
+            } else {
+                // A name: matches at any depth.
+                rel.split('/').any(|seg| glob(pat, seg))
+            }
+        })
+    }
+
+    /// Leave this entry out of the comparison entirely (both sides and the base).
+    pub fn skips(&self, rel: &str, is_dir: bool, size: u64) -> bool {
+        self.excluded(rel) || (!is_dir && self.max_size.is_some_and(|m| size > m))
+    }
+
+    /// May this planned action run under the task's direction and delete rules?
+    pub fn allows(&self, a: &SyncAction) -> bool {
+        use SyncAction as A;
+        let to_server = matches!(
+            a,
+            A::RemoteRename { .. } | A::RemoteMkdir { .. } | A::Upload { .. } | A::RemoteRemove { .. }
+        );
+        let to_local = matches!(
+            a,
+            A::LocalRename { .. } | A::LocalMkdir { .. } | A::Download { .. } | A::LocalTrash { .. }
+        );
+        match self.direction {
+            Direction::TwoWay => {}
+            Direction::DownloadOnly if to_server || matches!(a, A::Conflict { .. }) => return false,
+            Direction::UploadOnly if to_local || matches!(a, A::Conflict { .. }) => return false,
+            _ => {}
+        }
+        !(self.keep_remote && matches!(a, A::RemoteRemove { .. }))
+    }
+
+    /// Short text for logs and the "nothing changed" signature (a new filter forces a new pass).
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if self.direction != Direction::default() {
+            parts.push(format!("{:?}", self.direction).to_lowercase());
+        }
+        if !self.exclude.is_empty() {
+            parts.push(format!("excluding {}", self.exclude.join(", ")));
+        }
+        if let Some(m) = self.max_size {
+            parts.push(format!("files up to {}", crate::fmt::size(m)));
+        }
+        if self.keep_remote {
+            parts.push("local deletes kept on NAS".into());
+        }
+        parts.join("; ")
+    }
+}
+
+/// Parse `500M`, `2G`, `100k` or a byte count.
+pub fn parse_size(s: &str) -> std::result::Result<u64, String> {
+    let s = s.trim();
+    let (num, mult) = match s.char_indices().find(|(_, c)| c.is_ascii_alphabetic()) {
+        Some((i, _)) => {
+            let unit = s[i..].to_ascii_lowercase();
+            let m = match unit.trim_end_matches(['b', 'i']) {
+                "" => 1,
+                "k" => 1 << 10,
+                "m" => 1 << 20,
+                "g" => 1 << 30,
+                "t" => 1u64 << 40,
+                _ => return Err(format!("unknown size unit in {s:?} (use k, M, G or T)")),
+            };
+            (&s[..i], m)
+        }
+        None => (s, 1),
+    };
+    let n: f64 = num.trim().parse().map_err(|_| format!("not a size: {s:?}"))?;
+    Ok((n * mult as f64) as u64)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ConflictPolicy {
@@ -839,6 +983,81 @@ pub fn content_oracle<'a>(dest: &'a Path) -> impl Fn(&str, &RemoteEntry) -> bool
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn filters_match_paths_and_names() {
+        let f = Filter {
+            exclude: vec![
+                "Photos/2019".into(),
+                "*.mov".into(),
+                "node_modules".into(),
+                "Archive/*/raw".into(),
+                "/Music".into(),
+            ],
+            max_size: Some(100),
+            ..Default::default()
+        };
+        assert!(f.excluded("Photos/2019"));
+        assert!(f.excluded("Photos/2019/a.jpg"));
+        assert!(!f.excluded("Photos/2019x/a.jpg"));
+        assert!(!f.excluded("Photos/2020/a.jpg"));
+        assert!(f.excluded("Videos/clip.mov"));
+        assert!(f.excluded("src/node_modules/x/y.js"));
+        assert!(f.excluded("Archive/2001/raw/img.cr2"));
+        assert!(!f.excluded("Archive/2001/jpg/img.jpg"));
+        assert!(f.excluded("Music/a.mp3") && f.excluded("Music"));
+        assert!(!f.excluded("Old/Music/a.mp3"), "a leading / anchors at the root");
+        assert!(f.skips("big.bin", false, 101));
+        assert!(!f.skips("big", true, 101));
+        assert!(!f.skips("small.bin", false, 100));
+        assert!(glob("a*b?c", "aXXbYc") && !glob("a*b?c", "aXXbc") && glob("*", ""));
+    }
+
+    #[test]
+    fn direction_and_keep_remote() {
+        let up = SyncAction::Upload {
+            rel: "a".into(),
+            base_sync_id: 0,
+            reason: "new locally",
+        };
+        let rm = SyncAction::RemoteRemove {
+            rel: "a".into(),
+            sync_id: 1,
+            max_id: 1,
+            is_dir: false,
+            reason: "x",
+        };
+        let trash = SyncAction::LocalTrash {
+            rel: "a".into(),
+            reason: "x",
+        };
+        let down = Filter {
+            direction: Direction::DownloadOnly,
+            ..Default::default()
+        };
+        assert!(!down.allows(&up) && !down.allows(&rm) && down.allows(&trash));
+        let upo = Filter {
+            direction: Direction::UploadOnly,
+            ..Default::default()
+        };
+        assert!(upo.allows(&up) && upo.allows(&rm) && !upo.allows(&trash));
+        let keep = Filter {
+            keep_remote: true,
+            ..Default::default()
+        };
+        assert!(keep.allows(&up) && !keep.allows(&rm) && keep.allows(&trash));
+        assert!(Filter::default().is_empty());
+    }
+
+    #[test]
+    fn sizes_parse() {
+        assert_eq!(parse_size("500"), Ok(500));
+        assert_eq!(parse_size("2k"), Ok(2048));
+        assert_eq!(parse_size("1.5M"), Ok(1_572_864));
+        assert_eq!(parse_size("2GB"), Ok(2 << 30));
+        assert_eq!(parse_size("1GiB"), Ok(1 << 30));
+        assert!(parse_size("3 parsecs").is_err());
+    }
+
     use super::*;
 
     fn rf(rel: &str, id: &str, sid: u64, hash: &str, size: u64) -> RemoteEntry {

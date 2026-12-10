@@ -30,8 +30,15 @@ binary, honest status, JSON everywhere, safe defaults.
 | `--trace` | print every request/reply with secrets redacted |
 | `--profile <name>` *(planned)* | several NAS / accounts |
 
-Paths are Drive paths: `/mydrive/...` (My Drive) and `/team-folders/<name>/...`. A path without
-that prefix means `/mydrive/<path>`.
+NAS paths use the names DSM and the official client show: **`home/...`** is your personal space
+(My Drive) and **`<team folder>/...`** a team folder (`photo/2020`). A leading `/` is optional.
+On the wire these are `/mydrive/...` and `/team-folders/<name>/...`; those forms are still
+accepted, so older scripts keep working.
+
+`--host` (and `sdrive login`) also take a **QuickConnect ID**: sdrive asks Synology's directory
+for the NAS's addresses and tries the LAN address, then the public address/DDNS on the
+router-forwarded port, so a laptop keeps syncing away from home. The relay (when no port is
+forwarded) is not implemented yet; sdrive says so instead of failing silently.
 
 ## Exit codes
 
@@ -102,12 +109,14 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 | `sdrive verify LOCAL` | **now** | Re-list the server folder and compare every local file by size, MD4 and mtime. Exit 2 on any difference. |
 | `sdrive sync LOCAL REMOTE [--dry-run] [--conflict keep-both\|newer\|server\|local] [--watch] [--max-deletes N] [--init-existing]` | **now** | Two-way sync, three-way merge against sdrive's own state DB (`LOCAL/.sdrive/state.sqlite`). Renames are replayed as renames (server: file id; local: inode). Conflicts keep both by default (`name (conflict <host> <date>).ext` on both sides). A delete never wins over an edit made on the other side. Local deletions go to `LOCAL/.trash/<run>/`, server deletions to the Drive recycle bin. Files changed in the last `--settle` seconds wait for the next run. `--watch` re-syncs on any change (polling). |
 | `sdrive sync status [PAIR]` | P3 | Truthful per-pair state: cursor vs head, local scan backlog, conflicts. |
-| `sdrive service install LOCAL REMOTE [--interval S] [--conflict …] [--max-deletes N]` / `list` / `logs LOCAL` / `uninstall LOCAL` | **now** | Runs `sync LOCAL REMOTE --watch` in the background: a launchd agent on macOS (`~/Library/LaunchAgents/io.github.denisq.sdrive.<folder>-<hash>.plist`, restarted at login and on crash, low-priority I/O, log in `~/Library/Logs/sdrive/`), a `systemd --user` unit on Linux (untested). `install` validates the pair with a dry run first and refuses a cargo `target/` binary. `list` shows the agent state, last check, last sync result and last error (exit 2 if something is wrong). |
+| `sync … --exclude PATH\|PATTERN … --max-size SIZE --direction two-way\|download-only\|upload-only --keep-on-nas` | **now** | Selective sync per pair. `--exclude /Photos` or `Photos/2019` skips a path from the pair's root, `--exclude '*.mov'` or `node_modules` a name at any depth; skipped items are left alone on both sides (never deleted). `--max-size 2G` skips bigger files. `--direction` limits which way changes flow; `--keep-on-nas` keeps files on the NAS when they are deleted locally. The same flags work on `service install`. |
+| `sdrive service install LOCAL REMOTE [--interval S] [--conflict …] [--max-deletes N] [filters]` / `list` / `sync LOCAL` / `logs LOCAL` / `uninstall LOCAL` | **now** | Runs `sync LOCAL REMOTE --watch` in the background: a launchd agent on macOS (`~/Library/LaunchAgents/io.github.denisq.sdrive.<folder>-<hash>.plist`, restarted at login and on crash, low-priority I/O, log in `~/Library/Logs/sdrive/`), a `systemd --user` unit on Linux (untested). `install` validates the pair with a dry run first and refuses a cargo `target/` binary; installing again over an existing pair changes its options. `sync LOCAL` asks the running agent for a full pass at once (it watches `LOCAL/.sdrive/wake`), without a restart. `list` shows the agent state, last check, last sync result and last error (exit 2 if something is wrong). |
 
 ### Debugging
 
 | command | status | description |
 |---|---|---|
+| `sdrive app install [--open-at-login\|--no-open-at-login]` | **now** | macOS: build `~/Applications/sdrive.app`, one bundle holding the menu-bar app (`sdrive-ui`, the bundle's main program) and the agent (`sdrive`), so both share one Local Network permission. |
 | `sdrive raw ACTION ['{json fields}'] [--cmd HEX]` | now | Send one action from the read-only allow-list and print the reply (secrets redacted). Write actions are refused before connecting. |
 
 ## Phase-2 safety rules (`pull`)
@@ -130,8 +139,9 @@ local network; if no prompt appears, add `~/Applications/sdrive.app` with "+" in
 Privacy & Security → Local Network. Verified: the agent connected after that, and the permission
 survived reinstalling (new code signature, same bundle id).
 
-`sdrive service pause|resume|restart LOCAL`: pause unloads the agent and parks its plist (it stays
-off across logins), resume brings it back, restart runs a full pass at once ("Sync now").
+`sdrive service pause|resume|restart|sync LOCAL`: pause unloads the agent and parks its plist (it
+stays off across logins), resume brings it back, restart restarts it, `sync` asks the running agent
+for a full pass now ("Sync now").
 
 **Change notifications.** `--watch` (and so the agent) sleeps until something happens: FSEvents
 on the local folder (via the `notify` crate; `.sdrive` and `.trash` are ignored) and the server's
@@ -142,18 +152,27 @@ wake the long poll; changes from other devices are expected to. A cheap re-check
 nothing changed) every 60 s covers that case. Passes on one folder are serialised with a lock file
 (`.sdrive/lock`), so a manual `sdrive sync` never overlaps the agent.
 
-**Desktop app.** `sdrive-ui` (build with `--features ui`) shows the sync tasks, their status and
-last result, and drives `sdrive service …`, `sdrive status` and `sdrive login --password-stdin`.
-`SDRIVE_UI_PAGE=tasks|add|activity|official|account` opens a given page (for screenshots).
+**Desktop app.** `sdrive-ui` (build with `--features ui`; `sdrive app install` puts it in
+`~/Applications/sdrive.app`) shows the sync tasks, their status and last result, and drives
+`sdrive service …`, `sdrive status` and `sdrive login --password-stdin`. Per task, *Options…*
+sets the direction, conflict rule, size limit, folders to sync (ticked from the NAS's folder list)
+and skip patterns. It lives in the **menu bar**: the icon shows the overall state (a dot when a
+task needs attention), the last synced files (from each pair's `recent` table), *Sync Now*,
+*Pause/Resume Syncing*, the task folders and *Open sdrive…*. Closing the window keeps it in the
+menu bar; *Quit* quits the app, the background syncs keep running.
+`SDRIVE_UI_PAGE=tasks|add|activity|official|account` opens a given page (for screenshots) and
+`SDRIVE_NO_TRAY=1` skips the menu-bar icon.
 
 The supervised `--watch` loop never exits on errors (sleeping NAS, network change, refused run):
-it logs, reconnects and backs off up to 5 minutes. A pass where nothing changed costs one request
+it logs, reconnects and backs off up to 1 minute. After a long-poll outage (sleep, Wi-Fi change)
+it runs a full pass as soon as the connection is back, and a dead connection is noticed within
+~90 s (60 s polls). A pass where nothing changed costs one request
 (journal head) plus a local scan.
 
 ## Phase-3 safety rules (writes)
 
 - Writes (`upload`, `rename`, `remove`) are only sent through a guard that requires every path to
-  be equal to or below a `--write-root` (default `/mydrive/sdrive-test`), with no `..` or `.`
+  be equal to or below a `--write-root` (default `home/sdrive-test`), with no `..` or `.`
   parts. The read-only allow-list for every other command is unchanged.
 - Writes only ever use sdrive's own session (`sdrive login`), never the official client's.
 - `sync` refuses: a local folder that is suddenly empty while files were synced before (unmounted
@@ -185,7 +204,7 @@ Keychain / Secret Service                  session token (service "synology-driv
 
 ```sh
 sdrive info
-sdrive ls -l /mydrive/Documents
+sdrive ls -l home/Documents
 sdrive stat "/team-folders/photo/2026/IMG_0001.jpg"
 sdrive changes --since head --follow              # live feed of changes
 sdrive --json changes --since 2971000 | jq '.batch.events[] | select(.kind=="remove")'

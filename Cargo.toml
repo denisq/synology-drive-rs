@@ -22,6 +22,8 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+tray-icon = { version = "0.28.0", optional = true }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
 
 [[bin]]
 name = "sdrive"
@@ -39,4 +41,4 @@ strip = true
 
 [features]
 # The desktop app (sdrive-ui): cargo install --path . --features ui
-ui = ["dep:eframe", "dep:rfd"]
+ui = ["dep:eframe", "dep:rfd", "dep:tray-icon"]

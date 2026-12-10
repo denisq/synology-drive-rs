@@ -30,6 +30,19 @@ from the prior art.
 | TLS library (client) | OpenSSL 1.1 (`ssl_socket.cpp`, `libsynocat`) **[bin]** |
 | Remote access | QuickConnect lookup via `global.quickconnect.to`, relay tunnels, and UDP hole punching through `cloud-drive-connect` (`punchd`, localhost port in `client.conf`) **[bin]** |
 
+**QuickConnect lookup [live].** `POST https://global.quickconnect.to/Serv.php` with JSON
+`{"version": 1, "command": "get_server_info", "stop_when_error": false, "stop_when_success": false,
+"id": "cloudstation", "serverID": "<QuickConnect ID>", "is_gofile": false}`. The reply's `server`
+object lists the NAS's LAN interfaces (`interface[].ip`), `external.ip`, `ddns` and the host name;
+`service` gives `port` (6690) and `ext_port` (the router-forwarded port, set by UPnP or by hand;
+it can differ from 6690); `smartdns` gives host names that resolve to the LAN and WAN addresses.
+A client tries the LAN addresses first, then the WAN address / DDNS on `ext_port`, then on
+`port`. Measured away from home: the LAN address timed out, the DDNS name on `ext_port`
+answered, and TLS + `auth` worked as on the LAN (the certificate pin is the same). With no
+forwarded port the reply points at relay servers (`relay_ip`, `relay_port`, `env.control_host`);
+using them needs a `request_tunnel` call that sdrive does not implement yet. The official
+client's address finder (`conn-finder`) goes through the same stages. `src/quickconnect.rs`.
+
 Connection set-up **[live]**:
 
 1. `connect()` to `nas:6690`.

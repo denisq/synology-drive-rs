@@ -223,7 +223,8 @@ impl StateDb {
                  size INTEGER NOT NULL, mtime INTEGER NOT NULL, hash TEXT NOT NULL,
                  sync_id INTEGER NOT NULL, local_size INTEGER NOT NULL, local_mtime INTEGER NOT NULL,
                  max_id INTEGER NOT NULL DEFAULT 0, local_inode INTEGER NOT NULL DEFAULT 0);
-             CREATE INDEX IF NOT EXISTS files_file_id ON files(file_id);",
+             CREATE INDEX IF NOT EXISTS files_file_id ON files(file_id);
+             CREATE TABLE IF NOT EXISTS recent (ts INTEGER NOT NULL, line TEXT NOT NULL);",
         )?;
         // Mirrors created by version 1 lack the two phase-3 columns.
         let cols: Vec<String> = db
@@ -256,6 +257,31 @@ impl StateDb {
             .db
             .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
             .optional()?)
+    }
+
+    /// Remember one applied change (`get     a.txt  (…)`) for the app's "recent" list; keeps 200.
+    pub fn add_recent(&self, line: &str) {
+        let _ = self.db.execute(
+            "INSERT INTO recent(ts, line) VALUES (?1, ?2)",
+            rusqlite::params![unix_secs(SystemTime::now()) as i64, line],
+        );
+        let _ = self.db.execute(
+            "DELETE FROM recent WHERE rowid <= (SELECT max(rowid) FROM recent) - 200",
+            [],
+        );
+    }
+
+    /// Newest first: (unix time, line).
+    pub fn recent(&self, limit: usize) -> Result<Vec<(u64, String)>> {
+        let mut st = self
+            .db
+            .prepare("SELECT ts, line FROM recent ORDER BY rowid DESC LIMIT ?1")?;
+        let rows = st
+            .query_map([limit as i64], |r| {
+                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
@@ -630,6 +656,7 @@ impl Mirror<'_> {
     }
 
     pub(crate) fn log(&self, s: &str) {
+        self.db.add_recent(s);
         if self.verbose {
             eprintln!("{s}");
         }

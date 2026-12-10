@@ -58,6 +58,59 @@ pub struct ConnectOptions {
     pub device_uuid: String,
     pub timeout: Duration,
     pub trace: bool,
+    /// QuickConnect ID: when `host:port` does not answer, look up other routes to the NAS.
+    pub quickconnect: Option<String>,
+}
+
+/// Try `host:port`, then (if a QuickConnect ID is known) the directory's candidates. Each route
+/// gets a short TCP probe first so a dead address costs seconds, not the full timeout. Returns
+/// the channel and the address that worked.
+fn connect_any(opts: &ConnectOptions, first: &[(String, u16)]) -> Result<(Channel, String, u16)> {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let probe = |host: &str, port: u16| -> bool {
+        (host, port)
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut a| a.next())
+            .is_some_and(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok())
+    };
+    let mut tried = Vec::new();
+    let try_list = |list: Vec<(String, u16)>, tried: &mut Vec<String>| -> Option<(Channel, String, u16)> {
+        for (h, p) in list {
+            if tried.contains(&format!("{h}:{p}")) {
+                continue;
+            }
+            tried.push(format!("{h}:{p}"));
+            if !probe(&h, p) {
+                continue;
+            }
+            match Channel::connect(&h, p, opts.trust.clone(), opts.timeout) {
+                Ok(ch) => return Some((ch, h, p)),
+                Err(e) => tried.push(format!("({e:#})")),
+            }
+        }
+        None
+    };
+    if let Some(found) = try_list(first.to_vec(), &mut tried) {
+        return Ok(found);
+    }
+    if let Some(id) = &opts.quickconnect {
+        let info = crate::quickconnect::lookup(id)?;
+        let list = crate::quickconnect::candidates(&info)
+            .into_iter()
+            .map(|c| (c.host, c.port))
+            .collect();
+        if let Some(found) = try_list(list, &mut tried) {
+            return Ok(found);
+        }
+        if crate::quickconnect::relay_only(&info) {
+            bail!(
+                "the NAS is only reachable through a QuickConnect relay, which sdrive does not support yet (tried {})",
+                tried.join(", ")
+            );
+        }
+    }
+    bail!("cannot reach the NAS (tried {})", tried.join(", "))
 }
 
 pub struct Client {
@@ -76,8 +129,16 @@ pub struct Client {
 
 impl Client {
     /// Open a TLS channel. No session yet.
-    pub fn open(opts: ConnectOptions) -> Result<Self> {
-        let mut ch = Channel::connect(&opts.host, opts.port, opts.trust.clone(), opts.timeout)?;
+    pub fn open(mut opts: ConnectOptions) -> Result<Self> {
+        let first = if opts.host.is_empty() || opts.host.starts_with("qc:") {
+            Vec::new()
+        } else {
+            vec![(opts.host.clone(), opts.port)]
+        };
+        let (mut ch, host, port) = connect_any(&opts, &first)?;
+        // Remember the route that worked: reconnects try it first.
+        opts.host = host;
+        opts.port = port;
         ch.trace = opts.trace;
         Ok(Self {
             ch,
@@ -94,15 +155,17 @@ impl Client {
     /// Replace the channel with a fresh one (same server, trust and session). Needed after an
     /// error in the middle of a reply, which leaves the old stream out of sync.
     pub fn reconnect(&mut self) -> Result<()> {
-        let mut ch = Channel::connect(
-            &self.opts.host,
-            self.opts.port,
-            self.opts.trust.clone(),
-            self.opts.timeout,
-        )?;
+        let (mut ch, host, port) = connect_any(&self.opts, &[(self.opts.host.clone(), self.opts.port)])?;
+        self.opts.host = host;
+        self.opts.port = port;
         ch.trace = self.opts.trace;
         self.ch = ch;
         Ok(())
+    }
+
+    /// The address currently used (LAN IP, DDNS name, …).
+    pub fn route(&self) -> String {
+        format!("{}:{}", self.opts.host, self.opts.port)
     }
 
     pub fn peer_cert_signature(&self) -> &[u8] {
@@ -452,7 +515,7 @@ impl Client {
         }
         let req = self.envelope("long_poll", fields);
         self.ch
-            .set_read_timeout(Duration::from_secs(timeout.clamp(30, 300) + 90))?;
+            .set_read_timeout(Duration::from_secs(timeout.clamp(30, 300) + 30))?;
         let r = self.ch.request(scmd::REQUEST, &req);
         self.ch.set_read_timeout(self.opts.timeout)?;
         let r = r.context("long_poll failed")?;
@@ -521,11 +584,16 @@ pub fn write_path_allowed(roots: &[String], path: &str) -> Result<()> {
         return Ok(());
     }
     bail!(
-        "refusing to write to {path:?}: writes are only allowed under {}",
+        "refusing to write to {}: writes are only allowed under {}",
+        crate::paths::display(path),
         if roots.is_empty() {
             "nothing (read-only)".to_owned()
         } else {
-            roots.join(", ")
+            roots
+                .iter()
+                .map(|r| crate::paths::display(r))
+                .collect::<Vec<_>>()
+                .join(", ")
         }
     )
 }

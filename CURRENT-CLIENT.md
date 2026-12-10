@@ -234,7 +234,7 @@ Two things worth knowing from this:
 - `blacklist-wrapper.cpp: Failed to load BlackList config` (4 621 times) in the extension log: the
   extension cannot read `session/1/conf/blacklist.filter`, probably a sandbox path issue. Harmless
   for syncing but noisy.
-- `ProDSGetSvrAuth: Fail to open channel <public-ip>:56534` in `udc-manager` (usage statistics).
+- `ProDSGetSvrAuth: Fail to open channel <public-ip>:<forwarded-port>` in `udc-manager` (usage statistics).
 
 ## 7. Other people hitting the same problems
 

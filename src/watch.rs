@@ -20,6 +20,16 @@ pub enum Wake {
 
 /// Paths inside the mirror's own folders never wake the loop (our own state writes would
 /// otherwise trigger passes forever).
+/// `sdrive service sync` writes `.sdrive/<WAKE_FILE>`; the watcher turns it into a full pass.
+pub const WAKE_FILE: &str = "wake";
+
+fn is_wake_file(p: &Path) -> bool {
+    p.file_name().is_some_and(|n| n == WAKE_FILE)
+        && p.parent()
+            .and_then(|d| d.file_name())
+            .is_some_and(|n| n == crate::mirror::STATE_DIR)
+}
+
 pub fn relevant(root: &Path, p: &Path) -> bool {
     let Ok(rel) = p.strip_prefix(root) else { return true };
     let first = rel
@@ -40,10 +50,12 @@ pub fn watch_local(root: &Path, tx: Sender<Wake>) -> Result<notify::RecommendedW
     let canon: PathBuf = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let root2 = root.to_path_buf();
     let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(ev) = res
-            && ev.paths.iter().any(|p| relevant(&canon, p) && relevant(&root2, p))
-        {
-            let _ = tx.send(Wake::Local);
+        if let Ok(ev) = res {
+            if ev.paths.iter().any(|p| is_wake_file(p)) {
+                let _ = tx.send(Wake::Remote);
+            } else if ev.paths.iter().any(|p| relevant(&canon, p) && relevant(&root2, p)) {
+                let _ = tx.send(Wake::Local);
+            }
         }
     })?;
     w.watch(root, RecursiveMode::Recursive)?;
@@ -51,23 +63,27 @@ pub fn watch_local(root: &Path, tx: Sender<Wake>) -> Result<notify::RecommendedW
 }
 
 /// Long-poll the server on a dedicated connection; send `Wake::Remote` when the view changes.
-/// Runs until the receiver is gone. Errors back off (5 s to 5 min) and reconnect.
+/// Runs until the receiver is gone. Errors back off (5 s to 1 min) and reconnect.
 pub fn spawn_remote(mut client: Client, remote: String, view_id: u64, tx: Sender<Wake>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut backoff = Duration::from_secs(5);
+        let mut had_error = false;
         loop {
             let res = (|| -> Result<bool> {
                 let head = client.journal_head(&remote)?;
-                client.long_poll(view_id, head + 1, 120)
+                // 60 s polls: a dead connection (sleep, Wi-Fi change) is noticed within ~90 s.
+                client.long_poll(view_id, head + 1, 60)
             })();
             match res {
-                Ok(true) => {
+                Ok(changed) => {
                     backoff = Duration::from_secs(5);
-                    if tx.send(Wake::Remote).is_err() {
+                    // After an outage (sleep, network change) changes may have been missed while
+                    // we were not polling: ask for a full pass as soon as we are back.
+                    if (changed || had_error) && tx.send(Wake::Remote).is_err() {
                         return;
                     }
+                    had_error = false;
                 }
-                Ok(false) => backoff = Duration::from_secs(5),
                 Err(e) => {
                     let timed_out = e.chain().any(|c| {
                         c.downcast_ref::<std::io::Error>().is_some_and(|io| {
@@ -75,9 +91,10 @@ pub fn spawn_remote(mut client: Client, remote: String, view_id: u64, tx: Sender
                         })
                     });
                     if !timed_out {
+                        had_error = true;
                         eprintln!("long poll: {e:#}; retrying in {}s", backoff.as_secs());
                         std::thread::sleep(backoff);
-                        backoff = (backoff * 2).min(Duration::from_secs(300));
+                        backoff = (backoff * 2).min(Duration::from_secs(60));
                     }
                     let _ = client.reconnect();
                 }

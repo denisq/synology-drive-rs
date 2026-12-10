@@ -20,6 +20,9 @@ pub struct Profile {
     pub device_uuid: String,
     /// Signature of the NAS certificate accepted at login (pinned afterwards), colon hex.
     pub cert_signature: String,
+    /// QuickConnect ID, used to find the NAS when `host` does not answer (away from home).
+    #[serde(default)]
+    pub quickconnect: Option<String>,
 }
 
 pub fn config_dir() -> PathBuf {
