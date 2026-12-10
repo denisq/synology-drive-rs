@@ -235,3 +235,33 @@ Two things worth knowing from this:
   extension cannot read `session/1/conf/blacklist.filter`, probably a sandbox path issue. Harmless
   for syncing but noisy.
 - `ProDSGetSvrAuth: Fail to open channel <public-ip>:56534` in `udc-manager` (usage statistics).
+
+## 7. Other people hitting the same problems
+
+**Synology confirms the Local Network root cause.** A Synology staff post (Sep 2026),
+[*On-demand Sync Stuck at "Syncing" Due to Missing Local Network Permission on macOS*](https://community.synology.com/enu/forum/3/post/196561),
+calls it "a macOS system defect related to Local Network Privacy": the File Provider extension
+`com.synology.CloudStationUI.FileProvider` never triggers the permission prompt nor registers in
+System Settings → Privacy & Security → Local Network, so macOS silently blocks its LAN traffic.
+Synology's workarounds: a standard two-way sync task **without** On-demand Sync (it runs in the main
+process, not the extension), and reporting the bug to Apple. That matches section 4b-4c above, and
+it is why `sdrive sync` uses classic folder sync and runs its agent from an app bundle.
+
+Threads on Synology's community forum about the macOS client, by traction (checked 2026-12-10):
+
+| thread | started | replies | views | symptom |
+|---|---|---|---|---|
+| [On-demand Sync comes to Synology Drive Client on macOS!](https://community.synology.com/enu/forum/1/post/154119) | 2022-06 | 104 | 30 023 | launch thread, now a catch-all of On-demand problems |
+| [Synology Drive never ends syncing](https://community.synology.com/enu/forum/1/post/123427) | 2019-02 | 22 | 11 392 | "processing N files" counter that keeps growing (Mac) |
+| [Synology Drive stuck on Mac Os](https://community.synology.com/enu/forum/1/post/158478) | 2023-01 | 15 | 7 100 | stuck syncing |
+| [DSM 7.1 On-demand Sync on macOS](https://www.synoforum.com/threads/on-demand-sync-on-macos.9898/) (SynoForum) | 2022-11 | 8 | 6 180 | endless "Syncing", empty folder; reinstall fixed it |
+| [Synology Drive Client (Mac) Not Syncing](https://community.synology.com/enu/forum/1/post/196237) | 2026-06 | 21 | 4 093 | not syncing |
+| [Synology Drive Client Stuck at 49 Files](https://community.synology.com/enu/forum/1/post/146822) | 2021-08 | 10 | 3 716 | stuck "processing" counter |
+| [Very slow performance on-demand sync … on MacOS](https://community.synology.com/enu/forum/1/post/162803) | 2023-09 | 12 | 2 863 | On-demand slowness |
+| [Synology Drive FinderSync crash](https://community.synology.com/enu/forum/1/post/190533) | 2024-11 | 17 | 2 187 | Finder extension crash |
+| [Frustration with Synology Drive Sync on macOS – Completely Unreliable](https://community.synology.com/enu/forum/1/post/192381) | 2025-04 | 8 | 1 554 | unreliable sync |
+| [Fresh On-demand Sync task stays empty on macOS 27](https://community.synology.com/enu/forum/1/post/230120) | 2026-10 | 3 | 574 | empty task; "Failed to get file provider's syncing info" thousands of times (same log line as section 4) |
+
+If you are in one of these threads, `sdrive status` shows within seconds whether your client is
+really behind the server and whether macOS is blocking the extension.
+
