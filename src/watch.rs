@@ -26,9 +26,11 @@ pub fn relevant(root: &Path, p: &Path) -> bool {
         .components()
         .next()
         .map(|c| c.as_os_str().to_string_lossy().into_owned());
+    // `None`: an event about the root folder itself (inotify and FSEvents report one when the
+    // folder's own metadata changes); real content changes always carry their own path.
     !matches!(
         first.as_deref(),
-        Some(crate::mirror::STATE_DIR | crate::mirror::TRASH_DIR)
+        None | Some(crate::mirror::STATE_DIR | crate::mirror::TRASH_DIR)
     )
 }
 
@@ -126,6 +128,7 @@ mod tests {
             relevant(root, Path::new("/x/sync/docs/.trash")),
             "only top-level names are reserved"
         );
+        assert!(!relevant(root, Path::new("/x/sync")), "the root folder itself");
     }
 
     #[test]
@@ -148,7 +151,8 @@ mod tests {
         std::fs::create_dir_all(dir.join(".sdrive")).unwrap();
         let (tx, rx) = channel();
         let _w = watch_local(&dir, tx).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        // Let start-up events (the folders created just above) arrive and drain them.
+        let _ = wait(&rx, Duration::from_millis(800), Duration::from_millis(300));
         std::fs::write(dir.join(".sdrive/ignored"), "x").unwrap();
         assert!(
             wait(&rx, Duration::from_millis(1500), Duration::from_millis(200)).is_empty(),
