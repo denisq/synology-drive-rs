@@ -89,7 +89,7 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
   to changes within seconds: macOS file-system events (FSEvents) for the folder and the server's
   long poll for the NAS, with a cheap safety re-check every 60 s. `pause`, `resume`, `restart`,
   `sync` (a full pass now, no restart).
-- **Desktop app** (`sdrive-ui`, installed as `~/Applications/sdrive.app` by `sdrive app install`):
+- **Desktop app** (`sdrive-ui`, installed as `~/Applications/SDrive.app` by `sdrive app install`):
   a menu-bar icon with the state and the last synced files, sync tasks with live status, *Sync
   now*, pause/resume, task options (direction, folders to sync, skip patterns, size limit), the
   activity log, the official-client diagnosis with a "Copy report" button, and login. Every
@@ -106,7 +106,7 @@ Needs [Rust](https://rustup.rs) (stable, edition 2024).
 git clone https://github.com/denisq/synology-drive-rs && cd synology-drive-rs
 cargo install --path .                 # the CLI `sdrive`, into ~/.cargo/bin
 cargo install --path . --features ui   # also the desktop app `sdrive-ui`
-sdrive app install                     # macOS: ~/Applications/sdrive.app (menu bar + agent)
+sdrive app install                     # macOS: ~/Applications/SDrive.app (menu bar + agent)
 cargo test
 ```
 
@@ -154,8 +154,7 @@ clear text), certificate signatures, or your NAS's public address.
 
 ## Credits
 
-Icons in the app and its menu-bar menu: [Phosphor Icons](https://phosphoricons.com) (MIT), via
-`egui-pop-phosphor`; `assets/icon/make_menu_icons.swift` renders the menu ones.
+Icons in the app: [Phosphor Icons](https://phosphoricons.com) (MIT), via `egui-pop-phosphor`.
 
 The `PObject` encoder/decoder and its test vectors are adapted from
 [`sproto`](https://github.com/m1guelpf/sproto) by Miguel Piedrafita (MIT licence), and the protocol

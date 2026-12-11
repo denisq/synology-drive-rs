@@ -1,6 +1,6 @@
 //! On-demand files (macOS File Provider): the server side.
 //!
-//! The File Provider extension inside `sdrive.app` is sandboxed and thin. It asks this server,
+//! The File Provider extension inside `SDrive.app` is sandboxed and thin. It asks this server,
 //! run by the sdrive agent (`sdrive ondemand serve`), for what Finder needs. The server talks to
 //! the NAS with the ordinary client, so the extension never opens a connection to the NAS itself
 //! (that is what macOS's Local Network privacy blocks in the official client).

@@ -18,7 +18,8 @@ getrandom = "0.4.3"
 md4 = "0.10"
 notify = "9.0.0"
 objc2 = { version = "0.6", optional = true }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSMenu", "NSMenuItem", "NSImage", "objc2-core-foundation"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSMenu", "NSMenuItem", "NSImage", "NSApplication", "NSRunningApplication", "NSResponder", "NSView", "objc2-core-foundation"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry", "objc2-core-foundation"], optional = true }
 rfd = { version = "0.18.0", optional = true }
 rpassword = "7.5.5"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
@@ -44,4 +45,4 @@ strip = true
 
 [features]
 # The desktop app (sdrive-ui): cargo install --path . --features ui
-ui = ["dep:eframe", "dep:rfd", "dep:tray-icon", "dep:egui-pop-phosphor", "dep:objc2", "dep:objc2-app-kit"]
+ui = ["dep:eframe", "dep:rfd", "dep:tray-icon", "dep:egui-pop-phosphor", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]

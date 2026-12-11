@@ -215,7 +215,7 @@ enum Cmd {
         #[arg(short = 'n', long, default_value_t = 20)]
         lines: usize,
     },
-    /// Install ~/Applications/sdrive.app: the menu-bar app plus the background agent (macOS).
+    /// Install ~/Applications/SDrive.app: the menu-bar app plus the background agent (macOS).
     App {
         #[command(subcommand)]
         cmd: AppCmd,
@@ -341,7 +341,7 @@ enum NasCmd {
 
 #[derive(Subcommand)]
 enum AppCmd {
-    /// Build or refresh ~/Applications/sdrive.app from this sdrive and the sdrive-ui next to it.
+    /// Build or refresh ~/Applications/SDrive.app from this sdrive and the sdrive-ui next to it.
     Install {
         /// Open the menu-bar app when you log in.
         #[arg(long, conflicts_with = "no_open_at_login")]
@@ -1725,7 +1725,7 @@ fn ondemand_cmd(cli: &Cli, cmd: &OndemandCmd) -> Result<i32> {
         }
         let mut child = c
             .spawn()
-            .context("sdrive.app has no File Provider helper: run `sdrive app install`")?;
+            .context("SDrive.app has no File Provider helper: run `sdrive app install`")?;
         if let (Some(input), Some(mut si)) = (stdin, child.stdin.take()) {
             writeln!(si, "{input}")?;
         }
@@ -2550,7 +2550,7 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
             if cfg!(target_os = "macos") {
                 eprintln!(
                     "macOS will ask whether \"sdrive\" may use the local network: allow it. If no prompt appears, add\n  \
-                     ~/Applications/sdrive.app with \"+\" in System Settings > Privacy & Security > Local Network."
+                     ~/Applications/SDrive.app with \"+\" in System Settings > Privacy & Security > Local Network."
                 );
             }
             eprintln!(

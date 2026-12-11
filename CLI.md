@@ -120,8 +120,8 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 | `sync … --backup [--schedule continuous\|hourly\|daily@HH:MM]` (also on `service install`) | **now** | A **backup** instead of a sync: this computer → NAS only; deleting or changing a file here never deletes anything on the NAS (older versions stay in Drive's version history); when both sides changed, this computer's version wins. With a schedule the agent runs at that time (local time), catches up a run missed while the Mac slept, and `service sync` ("Back Up Now") runs it at once. The app shows the next run. |
 | `sdrive restore LOCAL [PATH] [--to DIR] [--overwrite]` | **now** | Copy a backup (or sync) task's files back from the NAS: all of it or one file/folder (`PATH`, relative to the task), into the task's folder or `--to` another one. By default only missing files are restored; existing ones are kept (`--overwrite` replaces them). MD4-checked, server mtimes. Nothing changes on the NAS. |
 | `sdrive recent [LOCAL] [-n N]` | **now** | What the background syncs changed, file by file, newest first, in plain words (downloaded, uploaded, moved, deleted, conflict) with the time and reason. The same list is in the app's Activity page (with *Show in Finder*) and the last 10 are in the menu-bar menu. History lives in each pair's state DB (`recent`, newest 200); an agent started on an older pair recovers it once from its log. |
-| `sdrive ondemand enable NAME REMOTE` / `disable NAME` / `list` | **now (macOS 15+)** | **On-demand files**: NAS folder `REMOTE` appears in Finder as `~/Library/CloudStorage/sdrive-NAME`; files are placeholders until opened, then download; *Remove Download* frees the space. A File Provider extension inside sdrive.app (sandboxed, built from `macos/fileprovider/` by `build.rs` with swiftc) asks a small server run by an sdrive agent on 127.0.0.1 (port and a random token handed over in the domain's `userInfo`; protocol in `src/fileprovider.rs`). The extension never contacts the NAS, so macOS's Local Network privacy (what blocks the official client's extension) does not apply. Inside `--write-root` (stored at enable) Finder can also create, edit, rename, move and delete (to the Drive recycle bin); elsewhere items are read-only. An edit to a file that changed on the NAS meanwhile is kept as a conflict copy. NAS changes reach Finder via the agent's long poll and a journal check every minute (about 20 s measured). Finder shows the usual cloud badges (not downloaded / downloading / local). First time: System Settings → General → Login Items & Extensions → File Providers → switch on "sdrive". In the app: New Task → On-demand. |
-| `sdrive app install [--open-at-login\|--no-open-at-login]` | **now** | macOS: build `~/Applications/sdrive.app`, one bundle holding the menu-bar app (`sdrive-ui`, the bundle's main program) and the agent (`sdrive`), so both share one Local Network permission. |
+| `sdrive ondemand enable NAME REMOTE` / `disable NAME` / `list` | **now (macOS 15+)** | **On-demand files**: NAS folder `REMOTE` appears in Finder as `~/Library/CloudStorage/sdrive-NAME`; files are placeholders until opened, then download; *Remove Download* frees the space. A File Provider extension inside SDrive.app (sandboxed, built from `macos/fileprovider/` by `build.rs` with swiftc) asks a small server run by an sdrive agent on 127.0.0.1 (port and a random token handed over in the domain's `userInfo`; protocol in `src/fileprovider.rs`). The extension never contacts the NAS, so macOS's Local Network privacy (what blocks the official client's extension) does not apply. Inside `--write-root` (stored at enable) Finder can also create, edit, rename, move and delete (to the Drive recycle bin); elsewhere items are read-only. An edit to a file that changed on the NAS meanwhile is kept as a conflict copy. NAS changes reach Finder via the agent's long poll and a journal check every minute (about 20 s measured). Finder shows the usual cloud badges (not downloaded / downloading / local). First time: System Settings → General → Login Items & Extensions → File Providers → switch on "sdrive". In the app: New Task → On-demand. |
+| `sdrive app install [--open-at-login\|--no-open-at-login]` | **now** | macOS: build `~/Applications/SDrive.app`, one bundle holding the menu-bar app (`sdrive-ui`, the bundle's main program) and the agent (`sdrive`), so both share one Local Network permission. |
 | `sdrive raw ACTION ['{json fields}'] [--cmd HEX]` | now | Send one action from the read-only allow-list and print the reply (secrets redacted). Write actions are refused before connecting. |
 
 ## Phase-2 safety rules (`pull`)
@@ -137,10 +137,10 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 A command-line binary started by launchd has no app identity, so macOS's Local Network privacy
 silently refuses its connections to the NAS (`No route to host`, os error 65): the same mechanism
 that broke Synology's File Provider extension. `sdrive service install` therefore copies the
-binary into `~/Applications/sdrive.app` (bundle id `io.github.denisq.sdrive`, with an
+binary into `~/Applications/SDrive.app` (bundle id `io.github.denisq.sdrive`, with an
 `NSLocalNetworkUsageDescription`, ad-hoc signed) and the agent runs it from there
 (`AssociatedBundleIdentifiers` points at it). macOS then asks once whether "sdrive" may use the
-local network; if no prompt appears, add `~/Applications/sdrive.app` with "+" in System Settings →
+local network; if no prompt appears, add `~/Applications/SDrive.app` with "+" in System Settings →
 Privacy & Security → Local Network. Verified: the agent connected after that, and the permission
 survived reinstalling (new code signature, same bundle id).
 
@@ -158,7 +158,7 @@ nothing changed) every 60 s covers that case. Passes on one folder are serialise
 (`.sdrive/lock`), so a manual `sdrive sync` never overlaps the agent.
 
 **Desktop app.** `sdrive-ui` (build with `--features ui`; `sdrive app install` puts it in
-`~/Applications/sdrive.app`) shows the sync tasks, their status and last result, and drives
+`~/Applications/SDrive.app`) shows the sync tasks, their status and last result, and drives
 `sdrive service …`, `sdrive status` and `sdrive login --password-stdin`. Per task, *Options…*
 sets the direction, conflict rule, size limit, folders to sync (ticked from the NAS's folder list)
 and skip patterns. It lives in the **menu bar**: the icon shows the overall state (a dot when a

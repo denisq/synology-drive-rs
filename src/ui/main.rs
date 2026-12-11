@@ -356,6 +356,29 @@ fn task_state(t: &TaskView) -> (&'static str, Health) {
     }
 }
 
+/// Show the app in the Dock (window open) or only in the menu bar (window closed). macOS only.
+fn set_dock_icon(on: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static STATE: AtomicU8 = AtomicU8::new(0); // 0 unknown, 1 dock, 2 menu bar only
+        let want = if on { 1 } else { 2 };
+        if STATE.swap(want, Ordering::Relaxed) == want {
+            return;
+        }
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+            app.setActivationPolicy(if on {
+                objc2_app_kit::NSApplicationActivationPolicy::Regular
+            } else {
+                objc2_app_kit::NSApplicationActivationPolicy::Accessory
+            });
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = on;
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -692,6 +715,12 @@ struct LoginForm {
     trust_cert: bool,
     result: Shared<Option<Result<String, String>>>,
     running: bool,
+    /// The dialog is shown.
+    open: bool,
+    /// Logging in again to an existing connection (its name is fixed).
+    fixed_name: bool,
+    /// Logged in: close the dialog on the next frame.
+    just_done: bool,
 }
 
 struct App {
@@ -712,6 +741,7 @@ struct App {
     toast: Option<(String, bool, Instant)>,
     tray: Option<tray::Tray>,
     quitting: bool,
+    logo: Option<egui::TextureHandle>,
 }
 
 impl App {
@@ -763,6 +793,9 @@ impl App {
             trust_cert: false,
             result: Arc::new(Mutex::new(None)),
             running: false,
+            open: false,
+            fixed_name: false,
+            just_done: false,
         };
         // SDRIVE_UI_PAGE=activity|official|account|add opens that page (handy for screenshots).
         let start = std::env::var("SDRIVE_UI_PAGE").unwrap_or_default();
@@ -793,6 +826,12 @@ impl App {
                 tray::Tray::new(ctx)
             },
             quitting: false,
+            logo: eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon_256.png"))
+                .ok()
+                .map(|d| {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([d.width as usize, d.height as usize], &d.rgba);
+                    ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
+                }),
         };
         if start == "official" {
             app.official_running = true;
@@ -811,8 +850,16 @@ impl App {
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
         ui.add_space(14.0);
-        ui.label(RichText::new("sdrive").size(22.0).strong().color(p.text));
-        ui.label(RichText::new("Synology Drive sync").size(12.0).color(p.text2));
+        ui.horizontal(|ui| {
+            if let Some(logo) = &self.logo {
+                ui.add(egui::Image::new((logo.id(), egui::vec2(40.0, 40.0))));
+            }
+            ui.vertical(|ui| {
+                ui.add_space(2.0);
+                ui.label(RichText::new("SDrive").size(20.0).strong().color(p.text));
+                ui.label(RichText::new("for Synology Drive").size(11.5).color(p.text2));
+            });
+        });
         ui.add_space(18.0);
         // Fixed-geometry rows (icon column, label column) painted by hand, like a macOS source
         // list: selection and hover change only the background, never the layout.
@@ -1401,7 +1448,21 @@ impl App {
     fn account_page(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
         let ctx = ui.ctx().clone();
-        ui.heading(RichText::new("NAS connections").strong());
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("NAS connections").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add(primary(&with_icon(ph::PLUS, "Add NAS…"))).clicked() {
+                    let f = &mut self.login;
+                    f.name = String::new();
+                    f.host = String::new();
+                    f.password.clear();
+                    f.otp.clear();
+                    f.trust_cert = false;
+                    f.fixed_name = false;
+                    f.open = true;
+                }
+            });
+        });
         ui.label(
             RichText::new(
                 "One login per NAS (or per account). Each sync task uses one connection, so tasks can sync with different NASes.",
@@ -1427,12 +1488,16 @@ impl App {
                             if ui.button(with_icon(ph::SIGN_OUT, "Log Out")).clicked() {
                                 self.act(&ctx, vec!["--nas".into(), name.clone(), "logout".into()]);
                             }
-                            if ui.button(with_icon(ph::ARROWS_CLOCKWISE, "Log In Again")).clicked() {
-                                self.login.name = name.clone();
+                            if ui.button(with_icon(ph::ARROWS_CLOCKWISE, "Log In Again…")).clicked() {
+                                let f = &mut self.login;
+                                f.name = name.clone();
                                 if let Some((u, h)) = account.split_once('@') {
-                                    self.login.user = u.to_owned();
-                                    self.login.host = h.rsplit_once(':').map(|x| x.0).unwrap_or(h).to_owned();
+                                    f.user = u.to_owned();
+                                    f.host = h.rsplit_once(':').map(|x| x.0).unwrap_or(h).to_owned();
                                 }
+                                f.password.clear();
+                                f.fixed_name = true;
+                                f.open = true;
                             }
                         });
                     });
@@ -1445,91 +1510,143 @@ impl App {
             });
             ui.add_space(10.0);
         }
-        card_frame(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width().min(640.0));
-            let f = &mut self.login;
-            let exists = connections.iter().any(|c| c.0 == f.name.trim());
-            ui.label(RichText::new(if exists { "Log in again" } else { "Add a NAS connection" }).strong());
-            ui.add_space(4.0);
-            egui::Grid::new("login")
-                .min_row_height(22.0)
-                .num_columns(2)
-                .spacing([12.0, 8.0])
-                .show(ui, |ui| {
-                    ui.label("Connection name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut f.name)
-                            .hint_text("e.g. home, office")
-                            .desired_width(280.0),
-                    );
-                    ui.end_row();
-                    ui.label("NAS address");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut f.host)
-                            .hint_text("IP, host name or QuickConnect ID")
-                            .desired_width(280.0),
-                    );
-                    ui.end_row();
-                    ui.label("DSM user");
-                    ui.add(egui::TextEdit::singleline(&mut f.user).desired_width(280.0));
-                    ui.end_row();
-                    ui.label("Password");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut f.password)
-                            .password(true)
-                            .desired_width(280.0),
-                    );
-                    ui.end_row();
-                    ui.label("2-factor code");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut f.otp)
-                            .hint_text("only if your account uses one")
-                            .desired_width(280.0),
-                    );
-                    ui.end_row();
+        if connections.is_empty() {
+            card_frame(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width().min(640.0));
+                ui.label(RichText::new("No NAS yet").strong());
+                ui.label("Add your NAS with Add NAS… (address, IP or QuickConnect ID, and your DSM user).");
+            });
+        }
+    }
+
+    fn login_dialog(&mut self, ctx: &egui::Context) {
+        if !self.login.open {
+            return;
+        }
+        let connections = self.snap.lock().unwrap().connections.clone();
+        let mut close = false;
+        let m = egui::Modal::new(egui::Id::unique("login"))
+            .frame(
+                egui::Frame::popup(&ctx.global_style())
+                    .inner_margin(egui::Margin::same(20))
+                    .corner_radius(12),
+            )
+            .show(ctx, |ui| {
+                let p = pal(ui);
+                ui.set_width(520.0);
+                let ctx = ui.ctx().clone();
+                let f = &mut self.login;
+                let exists = connections.iter().any(|c| c.0 == f.name.trim());
+                ui.heading(if f.fixed_name {
+                    format!("Log in again to {}", f.name)
+                } else {
+                    "Add a NAS connection".to_owned()
                 });
-            ui.checkbox(
-                &mut f.trust_cert,
-                "Trust this NAS's certificate (needed if the official client never connected to it)",
-            );
-            if f.running
-                && let Some(r) = f.result.lock().unwrap().clone()
-            {
-                f.running = false;
-                f.password.clear();
-                self.toast = Some(match r {
-                    Ok(_) => ("Logged in".into(), false, Instant::now()),
-                    Err(e) => (e, true, Instant::now()),
-                });
-            }
-            let label = if f.running { "Logging in…" } else { "Log In" };
-            let ready = !f.running && !f.password.is_empty() && !f.name.trim().is_empty() && !f.host.trim().is_empty();
-            if ui.add_enabled(ready, primary(&with_icon(ph::SIGN_IN, label))).clicked() {
-                let mut args = vec![
-                    "--nas".into(),
-                    f.name.trim().to_owned(),
-                    "login".into(),
-                    "--host".into(),
-                    f.host.trim().to_owned(),
-                    "--user".into(),
-                    f.user.trim().to_owned(),
-                    "--password-stdin".into(),
-                ];
-                if !f.otp.trim().is_empty() {
-                    args.extend(["--otp".into(), f.otp.trim().to_owned()]);
+                if !f.fixed_name && exists {
+                    ui.label(
+                        RichText::new(format!(
+                            "A connection named {:?} exists: logging in replaces it.",
+                            f.name.trim()
+                        ))
+                        .color(p.orange),
+                    );
                 }
-                if f.trust_cert {
-                    args.push("--accept-cert".into());
-                }
-                f.running = true;
-                spawn_cli(
-                    args,
-                    Some(std::mem::take(&mut f.password)),
-                    f.result.clone(),
-                    ctx.clone(),
+                ui.add_space(4.0);
+                egui::Grid::new("login")
+                    .min_row_height(22.0)
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Connection name");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut f.name)
+                                .hint_text("e.g. home, office")
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
+                        ui.label("NAS address");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut f.host)
+                                .hint_text("IP, host name or QuickConnect ID")
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
+                        ui.label("DSM user");
+                        ui.add(egui::TextEdit::singleline(&mut f.user).desired_width(280.0));
+                        ui.end_row();
+                        ui.label("Password");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut f.password)
+                                .password(true)
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
+                        ui.label("2-factor code");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut f.otp)
+                                .hint_text("only if your account uses one")
+                                .desired_width(280.0),
+                        );
+                        ui.end_row();
+                    });
+                ui.checkbox(
+                    &mut f.trust_cert,
+                    "Trust this NAS's certificate (needed if the official client never connected to it)",
                 );
-            }
-        });
+                if f.running
+                    && let Some(r) = f.result.lock().unwrap().clone()
+                {
+                    f.running = false;
+                    f.password.clear();
+                    if r.is_ok() {
+                        f.just_done = true;
+                    }
+                    self.toast = Some(match r {
+                        Ok(_) => ("Logged in".into(), false, Instant::now()),
+                        Err(e) => (e, true, Instant::now()),
+                    });
+                }
+                let label = if f.running { "Logging in…" } else { "Log In" };
+                let ready =
+                    !f.running && !f.password.is_empty() && !f.name.trim().is_empty() && !f.host.trim().is_empty();
+                if ui.add_enabled(ready, primary(&with_icon(ph::SIGN_IN, label))).clicked() {
+                    let mut args = vec![
+                        "--nas".into(),
+                        f.name.trim().to_owned(),
+                        "login".into(),
+                        "--host".into(),
+                        f.host.trim().to_owned(),
+                        "--user".into(),
+                        f.user.trim().to_owned(),
+                        "--password-stdin".into(),
+                    ];
+                    if !f.otp.trim().is_empty() {
+                        args.extend(["--otp".into(), f.otp.trim().to_owned()]);
+                    }
+                    if f.trust_cert {
+                        args.push("--accept-cert".into());
+                    }
+                    f.running = true;
+                    spawn_cli(
+                        args,
+                        Some(std::mem::take(&mut f.password)),
+                        f.result.clone(),
+                        ctx.clone(),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+                if f.just_done {
+                    f.just_done = false;
+                    close = true;
+                }
+            });
+        if close || (m.should_close() && !self.login.running) {
+            self.login.open = false;
+        }
     }
 
     fn add_dialog(&mut self, ctx: &egui::Context) {
@@ -2044,6 +2161,10 @@ impl eframe::App for App {
         if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            set_dock_icon(false);
+        } else {
+            // Window shown: a Dock icon and Cmd-Tab entry, like a normal app, while it is open.
+            set_dock_icon(true);
         }
         ctx.request_repaint_after(Duration::from_secs(2));
         if let Some(r) = self.action.lock().unwrap().take() {
@@ -2088,13 +2209,14 @@ impl eframe::App for App {
         self.add_dialog(&ctx);
         self.remove_dialog(&ctx);
         self.restore_dialog(&ctx);
+        self.login_dialog(&ctx);
     }
 }
 
 fn main() {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("sdrive")
+            .with_title("SDrive")
             .with_inner_size([980.0, 640.0])
             .with_min_inner_size([760.0, 480.0])
             .with_icon(Arc::new(
@@ -2102,7 +2224,7 @@ fn main() {
             )),
         ..Default::default()
     };
-    if let Err(e) = eframe::run_native("sdrive", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
+    if let Err(e) = eframe::run_native("SDrive", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
         eprintln!("{e}");
         std::process::exit(1);
     }

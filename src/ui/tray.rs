@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use eframe::egui;
-use tray_icon::menu::{IconMenuItem, Menu, MenuEvent, MenuId, NativeIcon, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{IconMenuItem, Menu, MenuEvent, MenuId, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::{Snapshot, ago};
@@ -29,6 +29,7 @@ pub struct Tray {
     actions: HashMap<MenuId, TrayAction>,
     signature: String,
     alert: bool,
+    popped: bool,
 }
 
 fn load_icon(alert: bool) -> Option<Icon> {
@@ -41,27 +42,31 @@ fn load_icon(alert: bool) -> Option<Icon> {
     Icon::from_rgba(d.rgba, d.width, d.height).ok()
 }
 
-/// Menu icons: Phosphor glyphs rendered by `assets/icon/make_menu_icons.swift`, drawn by macOS
-/// as template images (they follow light/dark menus like system icons).
-fn menu_icon(name: &str) -> Option<tray_icon::menu::Icon> {
-    let bytes: &[u8] = match name {
-        "down" => include_bytes!("../../assets/menu/down.png"),
-        "up" => include_bytes!("../../assets/menu/up.png"),
-        "move" => include_bytes!("../../assets/menu/move.png"),
-        "trash" => include_bytes!("../../assets/menu/trash.png"),
-        "conflict" => include_bytes!("../../assets/menu/conflict.png"),
-        "folder-new" => include_bytes!("../../assets/menu/folder-new.png"),
-        "history" => include_bytes!("../../assets/menu/history.png"),
-        "sync" => include_bytes!("../../assets/menu/sync.png"),
-        "pause" => include_bytes!("../../assets/menu/pause.png"),
-        "play" => include_bytes!("../../assets/menu/play.png"),
-        "folder" => include_bytes!("../../assets/menu/folder.png"),
-        "app" => include_bytes!("../../assets/menu/app.png"),
-        "quit" => include_bytes!("../../assets/menu/quit.png"),
-        _ => return None,
-    };
-    let d = eframe::icon_data::from_png_bytes(bytes).ok()?;
-    tray_icon::menu::Icon::from_rgba(d.rgba, d.width, d.height).ok()
+/// Text symbols shown in front of menu items. macOS 26+ does not draw item images in these
+/// menus (not even a native AppKit menu with SF Symbols), so symbols in the title are what
+/// reliably shows.
+fn glyph(icon: &str) -> &'static str {
+    match icon {
+        "down" => "↓",
+        "up" => "↑",
+        "move" => "⇄",
+        "trash" => "✕",
+        "conflict" => "⚠︎",
+        "folder-new" => "+",
+        "history" => "⟲",
+        "sync" => "↻",
+        "pause" => "⏸︎",
+        "play" => "▶︎",
+        _ => "",
+    }
+}
+
+fn dot(h: crate::Health) -> &'static str {
+    match h {
+        crate::Health::Good => "🟢",
+        crate::Health::Paused | crate::Health::Busy => "🟡",
+        crate::Health::Problem => "🔴",
+    }
 }
 
 fn kind_icon(k: synology_drive_rs::recent::Kind) -> &'static str {
@@ -114,15 +119,15 @@ fn model(snap: &Snapshot) -> Model {
     let broken = states.iter().filter(|(_, h)| *h == crate::Health::Problem).count();
     let all_paused = !specs.is_empty() && specs.iter().all(|(_, s)| s.paused);
     let status = if snap.account.is_none() {
-        "sdrive: not signed in".to_owned()
+        "SDrive: not signed in".to_owned()
     } else if specs.is_empty() {
-        "sdrive: no tasks yet".to_owned()
+        "SDrive: no tasks yet".to_owned()
     } else if broken > 0 {
-        format!("sdrive: {broken} task(s) need attention")
+        format!("SDrive: {broken} task(s) need attention")
     } else if all_paused {
-        "sdrive: paused".to_owned()
+        "SDrive: paused".to_owned()
     } else {
-        "sdrive: everything up to date".to_owned()
+        "SDrive: everything up to date".to_owned()
     };
     // With many tasks each gets a submenu, so it can hold more of its history.
     let per_task = if specs.len() <= 3 { 3 } else { 8 };
@@ -189,7 +194,7 @@ impl Tray {
         })));
         let icon = TrayIconBuilder::new()
             .with_icon_templated(load_icon(false)?)
-            .with_tooltip("sdrive")
+            .with_tooltip("SDrive")
             .with_menu(Box::new(Menu::new()))
             .build()
             .map_err(|e| eprintln!("no menu-bar icon: {e}"))
@@ -200,6 +205,7 @@ impl Tray {
             actions: HashMap::new(),
             signature: String::new(),
             alert: false,
+            popped: false,
         })
     }
 
@@ -217,11 +223,6 @@ impl Tray {
         }
         let menu = Menu::new();
         let actions = std::cell::RefCell::new(HashMap::new());
-        let dot = |h: crate::Health| match h {
-            crate::Health::Good => NativeIcon::StatusAvailable,
-            crate::Health::Paused | crate::Health::Busy => NativeIcon::StatusPartiallyAvailable,
-            crate::Health::Problem => NativeIcon::StatusUnavailable,
-        };
         // Template icon items (they follow light/dark menus); muda only applies a template icon
         // to an item already in a menu, so it is set after appending.
         let icon_item = |parent: &dyn Fn(&IconMenuItem),
@@ -229,12 +230,14 @@ impl Tray {
                          icon: Option<&str>,
                          enabled: bool,
                          action: Option<TrayAction>| {
-            let img = icon.and_then(menu_icon);
-            let item = IconMenuItem::new(label, enabled, img.clone(), None);
+            let g = icon.map(glyph).unwrap_or("");
+            let text = if g.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{g}  {label}")
+            };
+            let item = IconMenuItem::new(&text, enabled, None, None);
             parent(&item);
-            if let Some(img) = img {
-                item.set_icon_templated(Some(img));
-            }
             if let Some(a) = action {
                 actions.borrow_mut().insert(item.id().clone(), a);
             }
@@ -243,18 +246,23 @@ impl Tray {
             let _ = menu.append(it);
         };
         let overall = match m.state {
-            State::Good => NativeIcon::StatusAvailable,
-            State::Paused => NativeIcon::StatusPartiallyAvailable,
-            State::Attention => NativeIcon::StatusUnavailable,
-            State::Idle => NativeIcon::StatusNone,
+            State::Good => "🟢",
+            State::Paused => "🟡",
+            State::Attention => "🔴",
+            State::Idle => "⚪️",
         };
-        let _ = menu.append(&IconMenuItem::with_native_icon(&m.status, false, Some(overall), None));
+        let _ = menu.append(&IconMenuItem::new(
+            format!("{overall}  {}", m.status),
+            false,
+            None,
+            None,
+        ));
         let inline = m.tasks.len() <= 3;
         for t in &m.tasks {
             let _ = menu.append(&PredefinedMenuItem::separator());
             if inline {
                 // Section: the task (status dot; click opens its folder), then its latest changes.
-                let head = IconMenuItem::with_native_icon(&t.title, true, Some(dot(t.health)), None);
+                let head = IconMenuItem::new(format!("{}  {}", dot(t.health), t.title), true, None, None);
                 actions
                     .borrow_mut()
                     .insert(head.id().clone(), TrayAction::OpenFolder(t.folder.clone()));
@@ -272,7 +280,7 @@ impl Tray {
                     );
                 }
             } else {
-                let sub = Submenu::new(&t.title, true);
+                let sub = Submenu::new(format!("{}  {}", dot(t.health), t.title), true);
                 let _ = menu.append(&sub);
                 let add_sub = |it: &IconMenuItem| {
                     let _ = sub.append(it);
@@ -322,14 +330,36 @@ impl Tray {
                 Some(TrayAction::PauseAll),
             );
         }
-        icon_item(&top, "Open sdrive…", Some("app"), true, Some(TrayAction::Open));
+        icon_item(&top, "Open SDrive…", Some("app"), true, Some(TrayAction::Open));
         let _ = menu.append(&PredefinedMenuItem::separator());
-        icon_item(&top, "Quit sdrive", Some("quit"), true, Some(TrayAction::Quit));
+        icon_item(&top, "Quit SDrive", Some("quit"), true, Some(TrayAction::Quit));
         self.actions = actions.into_inner();
         if std::env::var_os("SDRIVE_DEBUG_MENU").is_some() {
             debug_menu(&menu);
         }
+        #[cfg(target_os = "macos")]
+        let popup = std::env::var_os("SDRIVE_DEBUG_MENU_POPUP").is_some() && !self.popped;
+        #[cfg(target_os = "macos")]
+        let ns_ptr = {
+            use tray_icon::menu::ContextMenu;
+            menu.ns_menu() as usize
+        };
         self.icon.set_menu(Some(Box::new(menu)));
+        // SDRIVE_DEBUG_MENU_POPUP=1: open the menu once for 4 s (to screenshot it), then close it.
+        #[cfg(target_os = "macos")]
+        if popup {
+            self.popped = true;
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                let m = ns_ptr as *mut objc2::runtime::AnyObject;
+                unsafe {
+                    let _: () = objc2::msg_send![m, cancelTracking];
+                }
+            });
+            let m = unsafe { &*(ns_ptr as *const objc2_app_kit::NSMenu) };
+            let at = objc2_foundation::NSPoint::new(1200.0, 1100.0);
+            m.popUpMenuPositioningItem_atLocation_inView(None, at, None);
+        }
     }
 
     /// Menu clicks since the last call.
@@ -363,33 +393,6 @@ fn debug_menu(menu: &Menu) {
                     img.as_ref().map(|m| m.isTemplate()).unwrap_or(false)
                 );
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn menu_icons_decode() {
-        for n in [
-            "down",
-            "up",
-            "move",
-            "trash",
-            "conflict",
-            "folder-new",
-            "history",
-            "sync",
-            "pause",
-            "play",
-            "folder",
-            "app",
-            "quit",
-        ] {
-            let bytes = std::fs::read(format!("assets/menu/{n}.png")).unwrap();
-            let d = eframe::icon_data::from_png_bytes(&bytes);
-            assert!(d.is_ok(), "{n}: {:?}", d.err());
-            assert!(super::menu_icon(n).is_some(), "{n}: Icon::from_rgba failed");
         }
     }
 }

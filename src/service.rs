@@ -159,11 +159,11 @@ fn unit_path(label: &str) -> PathBuf {
 
 /// macOS asks for (and lists) the Local Network permission per app. A bare binary started by
 /// launchd has no app identity, so it is silently refused ("No route to host"). Wrap the binary
-/// in `~/Applications/sdrive.app` with a bundle id and an `NSLocalNetworkUsageDescription`,
+/// in `~/Applications/SDrive.app` with a bundle id and an `NSLocalNetworkUsageDescription`,
 /// ad-hoc sign it, and return the executable inside.
-/// `~/Applications/sdrive.app`.
+/// `~/Applications/SDrive.app`.
 pub fn app_path() -> PathBuf {
-    home().join("Applications/sdrive.app")
+    home().join("Applications/SDrive.app")
 }
 
 /// Copy `from` to `to` through a temporary name: a running agent or app may still use the old file.
@@ -177,7 +177,7 @@ fn replace_file(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Build (or refresh) `~/Applications/sdrive.app`, the one bundle that holds both the background
+/// Build (or refresh) `~/Applications/SDrive.app`, the one bundle that holds both the background
 /// agent (`Contents/MacOS/sdrive`, run by launchd) and, when `sdrive-ui` sits next to `binary`,
 /// the menu-bar app as the bundle's main program. One bundle id means one Local Network
 /// permission for both. Returns the agent's path inside the bundle.
@@ -220,8 +220,8 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key><string>{BUNDLE_ID}</string>
-  <key>CFBundleName</key><string>sdrive</string>
-  <key>CFBundleDisplayName</key><string>sdrive</string>
+  <key>CFBundleName</key><string>SDrive</string>
+  <key>CFBundleDisplayName</key><string>SDrive</string>
   <key>CFBundleExecutable</key><string>{main}</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -232,7 +232,7 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
   <key>NSHighResolutionCapable</key><true/>
   <key>LSUIElement</key><true/>{background_only}
   <key>NSLocalNetworkUsageDescription</key>
-  <string>sdrive syncs your folders with your Synology NAS over the local network.</string>
+  <string>SDrive syncs your folders with your Synology NAS over the local network.</string>
 </dict>
 </plist>
 "#
@@ -278,6 +278,9 @@ fn write_file_provider(app: &Path) -> Result<bool> {
             Ok(())
         };
         write_exe(appex.join("MacOS/sdrive-fp"), FP_EXTENSION)?;
+        // Finder shows the extension's icon next to the on-demand location.
+        std::fs::create_dir_all(appex.join("Resources"))?;
+        std::fs::write(appex.join("Resources/AppIcon.icns"), APP_ICON)?;
         write_exe(app.join("Contents/MacOS/sdrive-fp-host"), FP_HOST)?;
         let version = env!("CARGO_PKG_VERSION");
         std::fs::write(
@@ -288,9 +291,10 @@ fn write_file_provider(app: &Path) -> Result<bool> {
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key><string>{FP_BUNDLE_ID}</string>
-  <key>CFBundleName</key><string>sdrive</string>
-  <key>CFBundleDisplayName</key><string>sdrive</string>
+  <key>CFBundleName</key><string>SDrive</string>
+  <key>CFBundleDisplayName</key><string>SDrive</string>
   <key>CFBundleExecutable</key><string>sdrive-fp</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>XPC!</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>
   <key>CFBundleVersion</key><string>{version}</string>
@@ -385,7 +389,7 @@ fn sign_bundle(app: &Path, has_fp: bool) -> Result<()> {
 const APP_ICON: &[u8] = include_bytes!("../assets/AppIcon.icns");
 
 /// LaunchAgent that opens the menu-bar app at login (no KeepAlive: "Quit" stays quit).
-pub const LOGIN_ITEM_LABEL: &str = "io.github.denisq.sdrive.app";
+pub const LOGIN_ITEM_LABEL: &str = "io.github.denisq.SDrive.app";
 
 pub fn login_item_path() -> PathBuf {
     home().join(format!("Library/LaunchAgents/{LOGIN_ITEM_LABEL}.plist"))
