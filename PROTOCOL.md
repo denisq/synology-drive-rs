@@ -38,10 +38,22 @@ object lists the NAS's LAN interfaces (`interface[].ip`), `external.ip`, `ddns` 
 it can differ from 6690); `smartdns` gives host names that resolve to the LAN and WAN addresses.
 A client tries the LAN addresses first, then the WAN address / DDNS on `ext_port`, then on
 `port`. Measured away from home: the LAN address timed out, the DDNS name on `ext_port`
-answered, and TLS + `auth` worked as on the LAN (the certificate pin is the same). With no
-forwarded port the reply points at relay servers (`relay_ip`, `relay_port`, `env.control_host`);
-using them needs a `request_tunnel` call that sdrive does not implement yet. The official
-client's address finder (`conn-finder`) goes through the same stages. `src/quickconnect.rs`.
+answered, and TLS + `auth` worked as on the LAN (the certificate pin is the same).
+
+**Relay [live].** When nothing direct answers, send the same body with
+`"command": "request_tunnel"` (and `"stop_when_success": true`) to `https://<env.control_host>/Serv.php`
+(the region's control server, e.g. `dec.quickconnect.to`). The reply repeats the server info and
+adds `service.relay_ip`, `relay_ipv6`, `relay_dn` (`synr-<region>.<ID>.direct.quickconnect.to`)
+and `relay_port` (a port allocated for this NAS's Drive service). The relay is a **plain TCP
+forwarder**: the `encrypt_channel` frame sent to `relay_ip:relay_port` gets the same 307-byte
+reply as the NAS gives on the LAN, and TLS (same pinned certificate), `auth` and every action
+work unchanged, end to end, so the relay only sees TLS. Measured: about 60 KB/s each way
+(2 MB up in 34 s, down in about 50 s), fine for documents, slow for media. The official client
+also has hole punching (`cloud-drive-connect` = `punchd`, UDT over UDP, `udp_punch_port`) and an
+HTTP-upgrade tunnel through `tunnel-proxy.synology.com` (`GET /syno-tunnel`, `Upgrade:
+SynologyTunnel`, `X-Target-Host/Port`, `X-AuthToken`); sdrive implements neither. The official
+address finder (`conn-finder`) tries, in order: IP/DNS as typed, cached QuickConnect info,
+SmartDNS, hole punching, QuickConnect addresses, DDNS, relay tunnel. `src/quickconnect.rs`.
 
 Connection set-up **[live]**:
 

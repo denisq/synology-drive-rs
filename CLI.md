@@ -37,8 +37,9 @@ accepted, so older scripts keep working.
 
 `--host` (and `sdrive login`) also take a **QuickConnect ID**: sdrive asks Synology's directory
 for the NAS's addresses and tries the LAN address, then the public address/DDNS on the
-router-forwarded port, so a laptop keeps syncing away from home. The relay (when no port is
-forwarded) is not implemented yet; sdrive says so instead of failing silently.
+router-forwarded port, and finally Synology's relay (when no port is forwarded; about 60 KB/s,
+still end-to-end TLS with the NAS's pinned certificate), so a laptop keeps syncing away from
+home. `SDRIVE_FORCE_RELAY=1` skips the direct routes (for testing).
 
 ## Exit codes
 

@@ -4,9 +4,12 @@
 //! The directory is `https://global.quickconnect.to/Serv.php`, command `get_server_info`, service
 //! id `cloudstation` (Drive's sync port). Its reply lists the NAS's LAN interfaces, its external
 //! IP and DDNS name, the Drive port (`service.port`, 6690) and the router's forwarded port
-//! (`service.ext_port`, e.g. via UPnP), plus SmartDNS host names. Relay servers
-//! (`relay_ip`/`relay_port`, for a NAS with no forwarded port) need a tunnel request to
-//! `env.control_host` and are not implemented yet.
+//! (`service.ext_port`, e.g. via UPnP), plus SmartDNS host names.
+//!
+//! When no address answers (no forwarded port, CGNAT, a guest network that blocks it), the
+//! relay: `request_tunnel` (same body) on `env.control_host` returns `service.relay_ip`,
+//! `relay_dn` and `relay_port`. The relay is a plain TCP forwarder to the NAS's Drive port, so the
+//! usual `encrypt_channel` + TLS (same certificate pin) + `auth` runs through it unchanged.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,11 +35,9 @@ pub fn looks_like_id(s: &str) -> bool {
         && s != "localhost"
 }
 
-/// Query the QuickConnect directory for `id`.
-pub fn lookup(id: &str) -> Result<Value> {
-    let id = id.strip_prefix("qc:").unwrap_or(id);
+fn agent() -> ureq::Agent {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let agent = ureq::Agent::config_builder()
+    ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
         .tls_config(
             ureq::tls::TlsConfig::builder()
@@ -46,22 +47,65 @@ pub fn lookup(id: &str) -> Result<Value> {
                 .build(),
         )
         .build()
-        .new_agent();
+        .new_agent()
+}
+
+/// One Serv.php command for the Drive service (`cloudstation`) of `id`.
+fn serv(host: &str, command: &str, id: &str) -> Result<Value> {
     let body = json!([{
-        "version": 1, "command": "get_server_info", "stop_when_error": "false",
-        "stop_when_success": "false", "id": "cloudstation", "serverID": id, "is_gofile": false,
+        "version": 1, "command": command, "stop_when_error": false,
+        "stop_when_success": command == "request_tunnel", "id": "cloudstation", "serverID": id,
+        "is_gofile": false,
     }]);
-    let mut resp = agent
-        .post("https://global.quickconnect.to/Serv.php")
+    let mut resp = agent()
+        .post(format!("https://{host}/Serv.php"))
         .send_json(&body)
-        .context("QuickConnect directory not reachable")?;
+        .with_context(|| format!("QuickConnect server {host} not reachable"))?;
     let v: Value = resp.body_mut().read_json().context("unexpected QuickConnect reply")?;
     let first = v.get(0).cloned().unwrap_or(v);
     match first.get("errno").and_then(Value::as_i64) {
         Some(0) => Ok(first),
         Some(4) => bail!("QuickConnect ID {id:?} is unknown or its NAS is offline (errno 4)"),
-        e => bail!("QuickConnect lookup for {id:?} failed (errno {e:?})"),
+        e => bail!("QuickConnect {command} for {id:?} failed (errno {e:?})"),
     }
+}
+
+/// Query the QuickConnect directory for `id`.
+pub fn lookup(id: &str) -> Result<Value> {
+    serv(
+        "global.quickconnect.to",
+        "get_server_info",
+        id.strip_prefix("qc:").unwrap_or(id),
+    )
+}
+
+/// Ask the region's control server for a relay tunnel to the NAS's Drive port. Returns
+/// addresses to connect to (IP first, then the relay's DNS name), all on the relay port.
+pub fn request_tunnel(id: &str, info: &Value) -> Result<Vec<Candidate>> {
+    let id = id.strip_prefix("qc:").unwrap_or(id);
+    let control = info
+        .pointer("/env/control_host")
+        .and_then(Value::as_str)
+        .unwrap_or("global.quickconnect.to");
+    let t = serv(control, "request_tunnel", id)?;
+    Ok(relay_candidates(&t))
+}
+
+fn relay_candidates(t: &Value) -> Vec<Candidate> {
+    let port = t.pointer("/service/relay_port").and_then(Value::as_u64).unwrap_or(0) as u16;
+    if port == 0 {
+        return Vec::new();
+    }
+    ["/service/relay_ip", "/service/relay_dn"]
+        .iter()
+        .filter_map(|p| t.pointer(p).and_then(Value::as_str))
+        .filter(|h| !h.is_empty() && *h != "NULL" && *h != "0.0.0.0")
+        .map(|h| Candidate {
+            host: h.to_owned(),
+            port,
+            kind: "relay",
+        })
+        .collect()
 }
 
 /// Addresses to try, best first: LAN, then the router's forwarded port on the WAN side.
@@ -105,14 +149,25 @@ pub fn candidates(info: &Value) -> Vec<Candidate> {
     out
 }
 
-/// True when the directory offers a relay for this service (not supported yet).
-pub fn relay_only(info: &Value) -> bool {
-    info.pointer("/service/relay_ip").is_some()
-        && info.pointer("/service/ext_port").and_then(Value::as_u64).unwrap_or(0) == 0
-}
-
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn relay_addresses() {
+        let t = serde_json::json!({ "service": {
+            "relay_ip": "198.51.100.4", "relay_dn": "synr-fr1.mynas.direct.quickconnect.to", "relay_port": 30067 } });
+        let c = super::relay_candidates(&t);
+        assert_eq!(
+            c.iter()
+                .map(|c| format!("{}:{}:{}", c.kind, c.host, c.port))
+                .collect::<Vec<_>>(),
+            [
+                "relay:198.51.100.4:30067",
+                "relay:synr-fr1.mynas.direct.quickconnect.to:30067"
+            ]
+        );
+        assert!(super::relay_candidates(&serde_json::json!({ "service": {} })).is_empty());
+    }
+
     use super::*;
 
     fn sample() -> Value {
@@ -167,13 +222,5 @@ mod tests {
                 "wan-dns:syn4-abc-203-0-113-7.mynas.direct.quickconnect.to:6690",
             ]
         );
-    }
-
-    #[test]
-    fn no_forwarded_port_means_relay_only() {
-        let mut v = sample();
-        v["service"] = json!({ "port": 6690, "ext_port": 0, "relay_ip": "198.51.100.1", "relay_port": 36743 });
-        assert!(relay_only(&v));
-        assert!(!relay_only(&sample()));
     }
 }

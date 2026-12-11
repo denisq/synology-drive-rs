@@ -96,18 +96,24 @@ fn connect_any(opts: &ConnectOptions, first: &[(String, u16)]) -> Result<(Channe
     }
     if let Some(id) = &opts.quickconnect {
         let info = crate::quickconnect::lookup(id)?;
-        let list = crate::quickconnect::candidates(&info)
+        // SDRIVE_FORCE_RELAY=1 (testing): skip the direct addresses.
+        if std::env::var_os("SDRIVE_FORCE_RELAY").is_none() {
+            let list = crate::quickconnect::candidates(&info)
+                .into_iter()
+                .map(|c| (c.host, c.port))
+                .collect();
+            if let Some(found) = try_list(list, &mut tried) {
+                return Ok(found);
+            }
+        }
+        // Last resort: Synology's relay (slower; traffic still end-to-end TLS with the NAS's
+        // pinned certificate, so the relay cannot read it).
+        let relay = crate::quickconnect::request_tunnel(id, &info)?
             .into_iter()
             .map(|c| (c.host, c.port))
             .collect();
-        if let Some(found) = try_list(list, &mut tried) {
+        if let Some(found) = try_list(relay, &mut tried) {
             return Ok(found);
-        }
-        if crate::quickconnect::relay_only(&info) {
-            bail!(
-                "the NAS is only reachable through a QuickConnect relay, which sdrive does not support yet (tried {})",
-                tried.join(", ")
-            );
         }
     }
     bail!("cannot reach the NAS (tried {})", tried.join(", "))

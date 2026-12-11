@@ -430,11 +430,15 @@ fn connect_as(cli: &Cli, auth: AuthSource) -> Result<Session> {
             && let Some(token) = profile::load_token(&p.account())?
         {
             let pin = channel::parse_colon_hex(&p.cert_signature).context("bad cert pin in profile")?;
-            // SDRIVE_FIRST_HOST (debugging): try this address first instead of the saved one.
+            // SDRIVE_FIRST_HOST / SDRIVE_FIRST_PORT (debugging): try this address first instead of the saved one.
             let first_host = std::env::var("SDRIVE_FIRST_HOST").unwrap_or_else(|_| p.host.clone());
+            let first_port = std::env::var("SDRIVE_FIRST_PORT")
+                .ok()
+                .and_then(|x| x.parse().ok())
+                .unwrap_or(p.port);
             let mut client = Client::open(ConnectOptions {
                 host: first_host,
-                port: p.port,
+                port: first_port,
                 trust: TlsTrust::PinnedSignature(pin),
                 device_uuid: p.device_uuid.clone(),
                 timeout,
@@ -643,7 +647,7 @@ fn run(cli: &Cli) -> Result<i32> {
             let mut c = connect_for_writes(cli)?;
             let p = drive_path(path);
             let r = c.mkdir(&p)?;
-            say(cli, &format!("created {p}"), &r)
+            say(cli, &format!("created {}", shown(&p)), &r)
         }
         Cmd::Put {
             local,
@@ -671,8 +675,9 @@ fn run(cli: &Cli) -> Result<i32> {
             say(
                 cli,
                 &format!(
-                    "uploaded {} -> {dest} (sync id {})",
+                    "uploaded {} -> {} (sync id {})",
                     local.display(),
+                    shown(&dest),
                     r.u64_or("sync_id", 0)
                 ),
                 &r,
@@ -687,7 +692,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 None => (n.u64_or("sync_id", 0), n.u64_or("max_id", 0)),
             };
             let r = c.rename(&src, &dst, sid, mid)?;
-            say(cli, &format!("moved {src} -> {dst}"), &r)
+            say(cli, &format!("moved {} -> {}", shown(&src), shown(&dst)), &r)
         }
         Cmd::Rm { path, base_sync_id } => {
             let mut c = connect_for_writes(cli)?;
@@ -698,7 +703,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 None => (n.u64_or("sync_id", 0), n.u64_or("max_id", 0)),
             };
             let r = c.remove(&p, sid, mid)?;
-            say(cli, &format!("removed {p} (to the Drive recycle bin)"), &r)
+            say(cli, &format!("removed {} (to the Drive recycle bin)", shown(&p)), &r)
         }
         Cmd::Raw {
             action,

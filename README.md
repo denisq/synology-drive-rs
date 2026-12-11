@@ -62,7 +62,7 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
 - `info`, `ls`, `stat`: browse your home space (`home/...`, "My Drive") and team folders
   (`<team folder>/...`).
 - **QuickConnect**: `sdrive login --host <QuickConnect ID>` finds the NAS on the LAN or, away from
-  home, through its public address / DDNS on the forwarded port (no relay yet).
+  home, through its public address / DDNS on the forwarded port, or else Synology's relay.
 - `changes`: the server's change journal after any `sync_id`, with `--follow`.
 - `status`: compares the official client's local databases with the server's journal and tells you
   what is really pending, including why the tray counter can be stuck.
