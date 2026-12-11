@@ -206,6 +206,38 @@ struct Snapshot {
     /// Saved NAS connections: (name, account).
     connections: Vec<(String, String)>,
     tasks: Vec<TaskView>,
+    /// On-demand folders (File Provider).
+    ondemand: Vec<OnDemandView>,
+}
+
+#[derive(Clone, Default)]
+struct OnDemandView {
+    name: String,
+    remote: String,
+    nas: String,
+    running: bool,
+}
+
+fn load_ondemand() -> Vec<OnDemandView> {
+    let dir = profile::config_dir().join("ondemand");
+    let mut out: Vec<OnDemandView> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
+            let name = v["name"].as_str()?.to_owned();
+            let label = format!("{}.ondemand.{name}", service::BUNDLE_ID);
+            Some(OnDemandView {
+                running: service::state(&label).running,
+                remote: v["remote"].as_str().unwrap_or("").to_owned(),
+                nas: v["nas"].as_str().unwrap_or("").to_owned(),
+                name,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
 type StateRow = (Option<u64>, Option<u64>, String, String, u64, Option<u64>);
@@ -269,6 +301,7 @@ fn load_snapshot() -> Snapshot {
         account,
         connections,
         tasks,
+        ondemand: load_ondemand(),
     }
 }
 
@@ -506,6 +539,10 @@ struct AddForm {
     editing: bool,
     /// A backup task (this Mac -> NAS, nothing deleted on the NAS) instead of a sync.
     backup: bool,
+    /// An on-demand folder (File Provider) instead of a sync.
+    ondemand: bool,
+    /// Its name in Finder (Locations › sdrive-NAME).
+    od_name: String,
     /// When a backup runs.
     when: When,
     /// HH:MM for a daily backup.
@@ -537,6 +574,8 @@ impl AddForm {
         let mut f = Self {
             editing: spec.is_some(),
             backup: false,
+            ondemand: false,
+            od_name: String::new(),
             when: When::Continuous,
             daily_at: "03:00".into(),
             nas: String::new(),
@@ -864,12 +903,13 @@ impl App {
             });
             ui.add_space(8.0);
         }
-        if snap.tasks.is_empty() {
+        if snap.tasks.is_empty() && snap.ondemand.is_empty() {
             card_frame(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width() - 2.0);
-                ui.label(RichText::new("No sync tasks yet").strong().size(15.0));
+                ui.label(RichText::new("No tasks yet").strong().size(15.0));
                 ui.label(
-                    "A sync task keeps a folder on this Mac and a folder on your NAS identical, in the background.",
+                    "Sync keeps a folder on this Mac and one on your NAS identical; Backup copies a Mac folder to \
+                     the NAS; On-demand shows a NAS folder in Finder and downloads files only when you open them.",
                 );
             });
             return;
@@ -1061,6 +1101,92 @@ impl App {
                             .color(p.orange),
                         );
                     }
+                });
+                ui.add_space(8.0);
+            }
+            for od in &snap.ondemand {
+                let finder = format!(
+                    "{}/Library/CloudStorage/sdrive-{}",
+                    std::env::var("HOME").unwrap_or_default(),
+                    od.name
+                );
+                card_frame(ui).show(ui, |ui| {
+                    ui.set_width(ui.available_width() - 2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&od.name).size(16.0).strong());
+                        egui::Frame::new()
+                            .stroke(Stroke::new(1.0, p.accent))
+                            .corner_radius(9)
+                            .inner_margin(egui::Margin::symmetric(8, 1))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().interact_size.y = 0.0;
+                                ui.label(
+                                    RichText::new(with_icon(ph::CLOUD, "On-demand"))
+                                        .size(11.5)
+                                        .color(p.accent),
+                                );
+                            });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (badge, color) = if od.running {
+                                ("Ready", p.green)
+                            } else {
+                                ("Not running", p.red)
+                            };
+                            egui::Frame::new()
+                                .fill(color)
+                                .corner_radius(10)
+                                .inner_margin(egui::Margin::symmetric(10, 3))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().interact_size.y = 0.0;
+                                    ui.label(RichText::new(badge).color(Color32::WHITE).size(12.0).strong());
+                                });
+                        });
+                    });
+                    egui::Grid::new(("od", &od.name))
+                        .min_row_height(22.0)
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("In Finder").color(p.text2));
+                            ui.horizontal(|ui| {
+                                ui.label(format!("Locations › sdrive-{}", od.name));
+                                let link = egui::Button::new(
+                                    RichText::new(with_icon(ph::ARROW_SQUARE_OUT, "Show in Finder"))
+                                        .size(12.5)
+                                        .color(p.accent),
+                                )
+                                .frame(false);
+                                if ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    let _ = Command::new("open").arg(&finder).spawn();
+                                }
+                            });
+                            ui.end_row();
+                            ui.label(RichText::new("NAS").color(p.text2));
+                            ui.label(if od.nas.is_empty() {
+                                synology_drive_rs::paths::display(&od.remote)
+                            } else {
+                                format!("{}  ·  {}", od.nas, synology_drive_rs::paths::display(&od.remote))
+                            });
+                            ui.end_row();
+                            ui.label(RichText::new("Files").color(p.text2));
+                            ui.label("Download when opened · right-click › Remove Download frees the space");
+                            ui.end_row();
+                        });
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.menu_button(RichText::new(ph::DOTS_THREE).size(15.0), |ui| {
+                                ui.set_min_width(200.0);
+                                if ui
+                                    .button(RichText::new(with_icon(ph::TRASH, "Remove from Finder")).color(p.red))
+                                    .on_hover_text("Nothing is deleted on the NAS")
+                                    .clicked()
+                                {
+                                    self.act(&ctx, vec!["ondemand".into(), "disable".into(), od.name.clone()]);
+                                    ui.close();
+                                }
+                            });
+                        });
+                    });
                 });
                 ui.add_space(8.0);
             }
@@ -1440,12 +1566,19 @@ impl App {
                 });
                 ui.add_enabled_ui(!f.editing, |ui| {
                     ui.horizontal(|ui| {
-                        ui.selectable_value(&mut f.backup, false, with_icon(ph::ARROWS_CLOCKWISE, "Sync"));
-                        ui.selectable_value(&mut f.backup, true, with_icon(ph::CLOUD_ARROW_UP, "Backup"));
+                        let mut kind = if f.ondemand { 2 } else if f.backup { 1 } else { 0 };
+                        ui.selectable_value(&mut kind, 0, with_icon(ph::ARROWS_CLOCKWISE, "Sync"));
+                        ui.selectable_value(&mut kind, 1, with_icon(ph::CLOUD_ARROW_UP, "Backup"));
+                        ui.selectable_value(&mut kind, 2, with_icon(ph::CLOUD, "On-demand"));
+                        f.backup = kind == 1;
+                        f.ondemand = kind == 2;
                     });
                 });
                 ui.label(
-                    RichText::new(if f.backup {
+                    RichText::new(if f.ondemand {
+                        "On-demand: a NAS folder appears in Finder (Locations). Files take no space until you open \
+                         them; right-click › Remove Download frees it again. Changes you make there go to the NAS."
+                    } else if f.backup {
                         "Backup: copies this Mac's folder to the NAS. Files you delete or change here stay on the NAS \
                          (older versions in Drive's version history); nothing is ever deleted on either side. \
                          Get files back with Restore."
@@ -1456,6 +1589,34 @@ impl App {
                 );
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 220.0).show(ui, |ui| {
+                if f.ondemand {
+                    egui::Grid::new("od_grid").min_row_height(22.0).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                        if connections.len() > 1 {
+                            ui.label("NAS connection");
+                            let shown = if f.nas.is_empty() { profile::DEFAULT.to_owned() } else { f.nas.clone() };
+                            egui::ComboBox::from_id_salt("od_nas").width(330.0).selected_text(&shown).show_ui(ui, |ui| {
+                                for (name, account) in &connections {
+                                    if ui.selectable_label(shown == *name, format!("{name}  ·  {account}")).clicked() {
+                                        f.nas = if name == profile::DEFAULT { String::new() } else { name.clone() };
+                                    }
+                                }
+                            });
+                            ui.end_row();
+                        }
+                        ui.label("Folder on the NAS");
+                        ui.add(egui::TextEdit::singleline(&mut f.remote).hint_text("home/… or <team folder>/…").desired_width(330.0));
+                        ui.end_row();
+                        ui.label("Name in Finder");
+                        if f.od_name.is_empty() {
+                            f.od_name = f.remote.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_owned();
+                        }
+                        ui.add(egui::TextEdit::singleline(&mut f.od_name).hint_text("letters, digits, - or _").desired_width(200.0));
+                        ui.end_row();
+                    });
+                    ui.label(RichText::new("Needs macOS 15+. The first time, macOS asks you to switch on \"sdrive\" under \
+                        System Settings › General › Login Items & Extensions › File Providers.").size(11.5).color(p.text2));
+                    return;
+                }
                 egui::Grid::new("add_grid").min_row_height(22.0).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     ui.label("Folder on this Mac");
                     ui.add_enabled_ui(!f.editing, |ui| {
@@ -1603,9 +1764,26 @@ impl App {
                     ui.label(RichText::new(e).color(p.red));
                 }
                 ui.horizontal(|ui| {
-                    let ok = !f.local.trim().is_empty() && !f.remote.trim().is_empty() && !f.running;
+                    let ok = (f.ondemand || !f.local.trim().is_empty())
+                        && !f.remote.trim().is_empty()
+                        && (!f.ondemand || profile::check_name(f.od_name.trim()).is_ok())
+                        && !f.running;
                     let verb = if f.editing { "Save" } else { "Create" };
                     if ui.add_enabled(ok, primary(if f.running { "Checking and starting…" } else { verb })).clicked() {
+                        if f.ondemand {
+                            let remote = f.remote.trim().trim_end_matches('/').to_owned();
+                            let mut args = f.nas_args();
+                            args.extend([
+                                "--write-root".into(),
+                                remote.clone(),
+                                "ondemand".into(),
+                                "enable".into(),
+                                f.od_name.trim().to_owned(),
+                                remote,
+                            ]);
+                            f.running = true;
+                            spawn_cli(args, None, f.result.clone(), ctx.clone());
+                        } else {
                         match f.filter_args() {
                             Err(e) => *f.result.lock().unwrap() = Some(Err(e)),
                             Ok(filters) => {
@@ -1632,6 +1810,7 @@ impl App {
                                 spawn_cli(args, None, f.result.clone(), ctx.clone());
                             }
                         }
+                        }
                     }
                     if ui.button("Cancel").clicked() {
                         close = true;
@@ -1642,8 +1821,10 @@ impl App {
             if f.result.lock().unwrap().as_ref().is_some_and(Result::is_ok) {
                 let msg = if f.editing {
                     "Options saved; the task restarted"
+                } else if f.ondemand {
+                    "On-demand folder added: see Locations in Finder"
                 } else {
-                    "Sync task created and started"
+                    "Task created and started"
                 };
                 self.toast = Some((msg.into(), false, Instant::now()));
             }

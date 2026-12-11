@@ -1695,6 +1695,9 @@ struct OndemandConfig {
     nas: String,
     port: u16,
     token: String,
+    /// Where Finder may write (drive paths); outside them items are read-only.
+    #[serde(default)]
+    write_roots: Vec<String>,
 }
 
 fn ondemand_dir() -> std::path::PathBuf {
@@ -1764,6 +1767,7 @@ fn ondemand_cmd(cli: &Cli, cmd: &OndemandCmd) -> Result<i32> {
                 },
                 port,
                 token: token.clone(),
+                write_roots: cli.write_roots.iter().map(|r| drive_path(r)).collect(),
             };
             std::fs::create_dir_all(ondemand_dir())?;
             let path = ondemand_dir().join(format!("{name}.json"));
@@ -1793,10 +1797,12 @@ fn ondemand_cmd(cli: &Cli, cmd: &OndemandCmd) -> Result<i32> {
             let home = std::env::var("HOME").unwrap_or_default();
             eprintln!(
                 "{} is now in Finder: {home}/Library/CloudStorage/sdrive-{name} (Locations in the sidebar).\n\
-Files download when opened; right-click > Remove Download frees the space. Read-only for now.\n\
+Files download when opened; right-click > Remove Download frees the space.\n\
+Writable inside: {}; read-only elsewhere.\n\
 If Finder says sync is not enabled: System Settings > General > Login Items & Extensions >\n\
 File Providers (the (i) button), switch on \"sdrive\".",
-                shown(&remote)
+                shown(&remote),
+                cfg.write_roots.iter().map(|r| shown(r)).collect::<Vec<_>>().join(", ")
             );
             Ok(EXIT_OK)
         }
@@ -1838,7 +1844,7 @@ File Providers (the (i) button), switch on \"sdrive\".",
         OndemandCmd::Serve { name } => {
             let cfg = load(name)?;
             let client = connect_nas(cli, AuthSource::Own, &cfg.nas)?.client;
-            let share = fileprovider::Share::new(client, &cfg.remote, name);
+            let share = fileprovider::Share::new(client, &cfg.remote, name, cfg.write_roots.clone());
             // NAS changes -> ask macOS to re-read the changes (signal the working set).
             let notify = (|| -> Result<()> {
                 let mut c = connect_nas(cli, AuthSource::Own, &cfg.nas)?.client;
@@ -1847,15 +1853,26 @@ File Providers (the (i) button), switch on \"sdrive\".",
                 let (tx, rx) = std::sync::mpsc::channel();
                 let _poll = synology_drive_rs::watch::spawn_remote(c, cfg.remote.clone(), view, tx);
                 let id = name.clone();
+                // A second connection checks the journal head every minute: changes made with
+                // this same login (other sdrive tasks) do not wake the long poll.
+                let mut head_client = connect_nas(cli, AuthSource::Own, &cfg.nas)?.client;
+                let remote = cfg.remote.clone();
                 std::thread::spawn(move || {
                     let _keep = _poll;
+                    let mut last = head_client.journal_head(&remote).unwrap_or(0);
                     loop {
-                        // Also every 10 minutes, in case a notification was missed.
-                        let _ = rx.recv_timeout(Duration::from_secs(600));
+                        let woke = rx.recv_timeout(Duration::from_secs(60)).is_ok();
                         while rx.try_recv().is_ok() {}
-                        let _ = std::process::Command::new(service::fp_host_path())
-                            .args(["signal", &id])
-                            .output();
+                        let head = head_client
+                            .journal_head(&remote)
+                            .or_else(|_| head_client.reconnect().and_then(|_| head_client.journal_head(&remote)))
+                            .unwrap_or(last);
+                        if woke || head != last {
+                            last = head;
+                            let _ = std::process::Command::new(service::fp_host_path())
+                                .args(["signal", &id])
+                                .output();
+                        }
                     }
                 });
                 Ok(())

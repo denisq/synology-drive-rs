@@ -85,11 +85,17 @@ pub fn spawn_remote(mut client: Client, remote: String, view_id: u64, tx: Sender
                     had_error = false;
                 }
                 Err(e) => {
+                    // A poll that outlived the read timeout: normal, poll again (the error type
+                    // wrapping the io::Error varies, so look at the message too).
+                    let text = format!("{e:#}");
                     let timed_out = e.chain().any(|c| {
                         c.downcast_ref::<std::io::Error>().is_some_and(|io| {
                             matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
                         })
-                    });
+                    }) || text.contains("os error 35")
+                        || text.contains("os error 60")
+                        || text.contains("Resource temporarily unavailable")
+                        || text.contains("timed out");
                     if !timed_out {
                         had_error = true;
                         eprintln!("long poll: {e:#}; retrying in {}s", backoff.as_secs());

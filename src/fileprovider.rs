@@ -23,7 +23,7 @@
 //! checked to lie inside the shared folder before anything is returned.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -47,6 +47,8 @@ pub struct Item {
     pub mtime: u64,
     /// Changes whenever the content or metadata changes (Drive sync id).
     pub version: u64,
+    /// Inside a write root: Finder may create, edit, rename and delete it.
+    pub writable: bool,
 }
 
 /// One shared NAS folder, as seen through the File Provider.
@@ -60,6 +62,10 @@ pub struct Share {
     name: String,
     /// View-relative folder path -> file id (parents of items).
     ids: Mutex<HashMap<String, String>>,
+    /// `/mydrive` or `/team-folders/<name>`: node paths are relative to it.
+    view_root: String,
+    /// Where writes are allowed (the same guard as the CLI's --write-root).
+    write_roots: Vec<String>,
 }
 
 fn norm(p: &str) -> String {
@@ -79,14 +85,33 @@ fn rel_in(root_rel: &str, node_path: &str) -> Option<String> {
 }
 
 impl Share {
-    pub fn new(client: Client, remote: &str, name: &str) -> Self {
+    pub fn new(mut client: Client, remote: &str, name: &str, write_roots: Vec<String>) -> Self {
+        client.allow_writes_under(write_roots.clone());
+        let view_root = match remote.strip_prefix("/team-folders/") {
+            Some(rest) => format!("/team-folders/{}", rest.split('/').next().unwrap_or("")),
+            None => "/mydrive".to_owned(),
+        };
         Self {
             client: Mutex::new(client),
-            remote: remote.to_owned(),
+            remote: remote.trim_end_matches('/').to_owned(),
             root_rel: norm(&view_relative(remote)),
             name: name.to_owned(),
             ids: Mutex::new(HashMap::new()),
+            view_root,
+            write_roots: write_roots
+                .into_iter()
+                .map(|r| r.trim_end_matches('/').to_owned())
+                .collect(),
         }
+    }
+
+    /// Drive path (`/mydrive/a/b.txt`) of a node path (`/a/b.txt`).
+    fn drive_path(&self, node_path: &str) -> String {
+        format!("{}/{}", self.view_root, norm(node_path))
+    }
+
+    fn may_write(&self, drive_path: &str) -> bool {
+        crate::client::write_path_allowed(&self.write_roots, drive_path).is_ok()
     }
 
     fn rel_of(&self, node_path: &str) -> Option<String> {
@@ -132,6 +157,7 @@ impl Share {
         let rel = self
             .rel_of(&node.path)
             .with_context(|| format!("{} is outside the shared folder", node.path))?;
+        let writable = self.may_write(&self.drive_path(&node.path));
         if rel.is_empty() {
             return Ok(Item {
                 id: ROOT.into(),
@@ -141,6 +167,7 @@ impl Share {
                 size: 0,
                 mtime: node.mtime,
                 version: node.max_id.max(node.sync_id),
+                writable,
             });
         }
         if node.is_dir() {
@@ -158,7 +185,148 @@ impl Share {
             size: if node.is_dir() { 0 } else { node.size },
             mtime: node.mtime,
             version: node.sync_id,
+            writable,
         })
+    }
+
+    /// Current node of an id (root included).
+    fn node(&self, id: &str) -> Result<Node> {
+        let node = Node::from(&self.with_client(|c| c.stat(&self.path_of(id)))?);
+        if node.removed || self.rel_of(&node.path).is_none() {
+            bail!("gone");
+        }
+        Ok(node)
+    }
+
+    /// Drive path of the folder `id` (the share itself for `root`).
+    fn folder_path(&self, id: &str) -> Result<String> {
+        if id == ROOT {
+            return Ok(self.remote.clone());
+        }
+        let n = self.node(id)?;
+        if !n.is_dir() {
+            bail!("not a folder");
+        }
+        Ok(self.drive_path(&n.path))
+    }
+
+    fn exists(&self, drive_path: &str) -> bool {
+        self.with_client(|c| c.stat(drive_path))
+            .map(|n| !Node::from(&n).removed)
+            .unwrap_or(false)
+    }
+
+    /// `dir/name`, or `dir/name 2`, `dir/name 3`… if taken.
+    fn free_path(&self, dir: &str, name: &str) -> String {
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
+            _ => (name.to_owned(), String::new()),
+        };
+        let mut p = format!("{dir}/{name}");
+        let mut n = 2;
+        while self.exists(&p) && n < 1000 {
+            p = format!("{dir}/{stem} {n}{ext}");
+            n += 1;
+        }
+        p
+    }
+
+    fn item_at(&self, drive_path: &str) -> Result<Item> {
+        let node = Node::from(&self.with_client(|c| c.stat(drive_path))?);
+        self.to_item(&node, None)
+    }
+
+    /// New file (with `content`) or folder in `parent`.
+    pub fn create(&self, parent: &str, name: &str, dir: bool, content: Option<&std::path::Path>) -> Result<Item> {
+        check_name(name)?;
+        let folder = self.folder_path(parent)?;
+        let path = self.free_path(&folder, name);
+        if !self.may_write(&path) {
+            bail!(
+                "read-only here: writes are allowed only under {}",
+                self.write_roots.join(", ")
+            );
+        }
+        if dir {
+            self.with_client(|c| c.mkdir(&path))?;
+        } else {
+            let content = content.context("no content for a new file")?;
+            self.with_client(|c| c.upload(&path, content, 0, "compare_mtime"))?;
+        }
+        self.item_at(&path)
+    }
+
+    /// Change content and/or name/folder. Returns the item now, and whether Finder should
+    /// download it again (the NAS had a newer version: the edit was kept as a conflict copy).
+    pub fn modify(
+        &self,
+        id: &str,
+        base: u64,
+        name: Option<&str>,
+        parent: Option<&str>,
+        content: Option<&std::path::Path>,
+    ) -> Result<(Item, bool)> {
+        let mut node = self.node(id)?;
+        let mut path = self.drive_path(&node.path);
+        if !self.may_write(&path) {
+            bail!(
+                "read-only here: writes are allowed only under {}",
+                self.write_roots.join(", ")
+            );
+        }
+        let mut refetch = false;
+        if let Some(content) = content {
+            if node.sync_id != base {
+                // Changed on the NAS meanwhile: keep both, the NAS version keeps the name.
+                let dir = path.rsplit_once('/').map(|x| x.0).unwrap_or(&self.remote).to_owned();
+                let now = crate::mirror::unix_secs(std::time::SystemTime::now());
+                let copy = self.free_path(&dir, &crate::sync::conflict_name(&node.name, "sdrive", now));
+                self.with_client(|c| c.upload(&copy, content, 0, "compare_mtime"))?;
+                refetch = true;
+            } else {
+                self.with_client(|c| c.upload(&path, content, node.sync_id, "compare_mtime"))?;
+                node = self.node(id)?;
+            }
+        }
+        let new_dir = match parent {
+            Some(p) => Some(self.folder_path(p)?),
+            None => None,
+        };
+        if name.is_some() || new_dir.is_some() {
+            let cur_name = node.name.clone();
+            let name = name.unwrap_or(&cur_name);
+            check_name(name)?;
+            let dir = match new_dir {
+                Some(d) => d,
+                None => path
+                    .rsplit_once('/')
+                    .map(|x| x.0.to_owned())
+                    .unwrap_or_else(|| self.remote.clone()),
+            };
+            let dst = format!("{dir}/{name}");
+            if dst != path {
+                if self.exists(&dst) {
+                    bail!("{name} already exists there");
+                }
+                self.with_client(|c| c.rename(&path, &dst, node.sync_id, node.max_id))?;
+                path = dst;
+            }
+        }
+        Ok((self.item_at(&path)?, refetch))
+    }
+
+    /// Delete (to the Drive recycle bin). Refused if the file changed on the NAS since `base`.
+    pub fn delete(&self, id: &str, base: u64) -> Result<()> {
+        let node = self.node(id)?;
+        let path = self.drive_path(&node.path);
+        if !self.may_write(&path) || id == ROOT {
+            bail!("read-only here");
+        }
+        if !node.is_dir() && base != 0 && node.sync_id != base {
+            bail!("changed on the NAS since; not deleted");
+        }
+        self.with_client(|c| c.remove(&path, node.sync_id, node.max_id))?;
+        Ok(())
     }
 
     pub fn item(&self, id: &str) -> Result<Item> {
@@ -232,6 +400,14 @@ impl Share {
     }
 }
 
+/// A single file or folder name: no separators, not `.`/`..`, not empty.
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        bail!("bad name {name:?}");
+    }
+    Ok(())
+}
+
 fn reply_err(out: &mut TcpStream, e: &anyhow::Error) {
     let missing = crate::mirror::is_gone(e)
         || format!("{e:#}").contains("outside the shared folder")
@@ -244,18 +420,40 @@ fn reply_err(out: &mut TcpStream, e: &anyhow::Error) {
 }
 
 fn handle(share: &Share, token: &str, mut s: TcpStream) -> Result<()> {
-    s.set_read_timeout(Some(Duration::from_secs(30)))?;
+    s.set_read_timeout(Some(Duration::from_secs(120)))?;
+    let mut reader = BufReader::new(s.try_clone()?);
     let mut line = String::new();
-    BufReader::new(s.try_clone()?).read_line(&mut line)?;
+    reader.read_line(&mut line)?;
     if line.trim().is_empty() {
         return Ok(()); // a bare connect (readiness check)
     }
     let req: Value = serde_json::from_str(line.trim()).context("bad request")?;
-    // Constant-time enough for a local secret compared once per connection.
     if req["token"].as_str() != Some(token) {
         bail!("bad token");
     }
+    // File content follows the request line when `size` is given (create / modify).
+    let body = match req["size"].as_u64() {
+        Some(size) if matches!(req["op"].as_str(), Some("create" | "modify")) => {
+            let tmp = std::env::temp_dir().join(format!(
+                "sdrive-ondemand-{}-{:?}.part",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let mut f = std::fs::File::create(&tmp)?;
+            let n = std::io::copy(&mut (&mut reader).take(size), &mut f)?;
+            if n != size {
+                let _ = std::fs::remove_file(&tmp);
+                bail!("short upload ({n} of {size} bytes)");
+            }
+            if let Some(m) = req["mtime"].as_u64() {
+                let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(m));
+            }
+            Some(tmp)
+        }
+        _ => None,
+    };
     let id = req["id"].as_str().unwrap_or(ROOT).to_owned();
+    let str_of = |k: &str| req[k].as_str().map(str::to_owned);
     let res: Result<Value> = match req["op"].as_str().unwrap_or("") {
         "item" => share.item(&id).map(|it| json!({ "ok": true, "item": it })),
         "list" => share.list(&id).map(|items| json!({ "ok": true, "items": items })),
@@ -263,6 +461,26 @@ fn handle(share: &Share, token: &str, mut s: TcpStream) -> Result<()> {
         "changes" => share.changes(req["since"].as_u64().unwrap_or(0)).map(
             |(u, d, a, expired)| json!({ "ok": true, "updated": u, "deleted": d, "anchor": a, "expired": expired }),
         ),
+        "create" => share
+            .create(
+                &str_of("parent").unwrap_or_else(|| ROOT.into()),
+                &str_of("name").unwrap_or_default(),
+                req["dir"].as_bool().unwrap_or(false),
+                body.as_deref(),
+            )
+            .map(|it| json!({ "ok": true, "item": it })),
+        "modify" => share
+            .modify(
+                &id,
+                req["base"].as_u64().unwrap_or(0),
+                str_of("name").as_deref(),
+                str_of("parent").as_deref(),
+                body.as_deref(),
+            )
+            .map(|(it, refetch)| json!({ "ok": true, "item": it, "refetch": refetch })),
+        "delete" => share
+            .delete(&id, req["base"].as_u64().unwrap_or(0))
+            .map(|()| json!({ "ok": true })),
         "fetch" => {
             if let Err(e) = share.fetch(&id, &mut s) {
                 reply_err(&mut s, &e);
@@ -271,6 +489,9 @@ fn handle(share: &Share, token: &str, mut s: TcpStream) -> Result<()> {
         }
         op => Err(anyhow::anyhow!("unknown op {op:?}")),
     };
+    if let Some(tmp) = body {
+        let _ = std::fs::remove_file(tmp);
+    }
     match res {
         Ok(v) => writeln!(s, "{v}")?,
         Err(e) => reply_err(&mut s, &e),
