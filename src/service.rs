@@ -278,9 +278,13 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
 
 /// App group shared by the app and its File Provider extension (the extension's documents group).
 pub const APP_GROUP: &str = "group.io.github.denisq.sdrive";
-/// SF Symbol Finder shows next to an on-demand location in its sidebar (a network drive).
+/// Symbol Finder shows next to an on-demand location in its sidebar: the S, a custom symbol in
+/// `Resources/Assets.car` (compiled from assets/symbol by the `symbol` GitHub workflow, so
+/// building needs no Xcode).
 #[cfg(fp_built)]
-const FP_SIDEBAR_SYMBOL: &str = "externaldrive.connected.to.line.below";
+const FP_SIDEBAR_SYMBOL: &str = "sdrive";
+#[cfg(fp_built)]
+const SIDEBAR_SYMBOL: &[u8] = include_bytes!("../assets/symbol/Assets.car");
 /// Bundle id of the File Provider extension.
 pub const FP_BUNDLE_ID: &str = "io.github.denisq.sdrive.fp";
 
@@ -319,6 +323,7 @@ fn write_file_provider(app: &Path, build_number: u64) -> Result<bool> {
         // location, like Google Drive's; the icns is for System Settings' extension list.
         std::fs::create_dir_all(appex.join("Resources"))?;
         std::fs::write(appex.join("Resources/AppIcon.icns"), APP_ICON)?;
+        std::fs::write(appex.join("Resources/Assets.car"), SIDEBAR_SYMBOL)?;
         write_exe(app.join("Contents/MacOS/sdrive-fp-host"), FP_HOST)?;
         let version = env!("CARGO_PKG_VERSION");
         std::fs::write(
