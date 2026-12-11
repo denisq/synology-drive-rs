@@ -145,6 +145,37 @@ fn xml(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Agents log to `~/Library/Logs/sdrive/<label>.log` (launchd appends to it forever). Keep it
+/// under 5 MB: every 10 minutes, move a bigger log's content to `<label>.log.1` (replacing the
+/// previous one) and empty it. launchd opened it for appending, so writing simply goes on at the
+/// new end. launchd tells the agent its label in `XPC_SERVICE_NAME`.
+pub fn spawn_log_rotation() {
+    let Ok(label) = std::env::var("XPC_SERVICE_NAME") else {
+        return;
+    };
+    if !label.starts_with(BUNDLE_ID) {
+        return;
+    }
+    let path = log_path(&label);
+    std::thread::spawn(move || {
+        loop {
+            let _ = rotate_log(&path, 5 << 20);
+            std::thread::sleep(std::time::Duration::from_secs(600));
+        }
+    });
+}
+
+fn rotate_log(path: &Path, max: u64) -> Result<bool> {
+    if std::fs::metadata(path)?.len() <= max {
+        return Ok(false);
+    }
+    let mut old = path.as_os_str().to_owned();
+    old.push(".1");
+    std::fs::copy(path, &old)?;
+    std::fs::OpenOptions::new().write(true).open(path)?.set_len(0)?;
+    Ok(true)
+}
+
 pub fn log_path(label: &str) -> PathBuf {
     home().join("Library/Logs/sdrive").join(format!("{label}.log"))
 }
@@ -436,7 +467,7 @@ pub fn set_open_at_login(on: bool) -> Result<()> {
 <plist version="1.0">
 <dict>
   <key>Label</key><string>{LOGIN_ITEM_LABEL}</string>
-  <key>ProgramArguments</key><array><string>/usr/bin/open</string><string>-a</string><string>{}</string></array>
+  <key>ProgramArguments</key><array><string>/usr/bin/open</string><string>-a</string><string>{}</string><string>--args</string><string>--hidden</string></array>
   <key>RunAtLoad</key><true/>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
   <key>AssociatedBundleIdentifiers</key><string>{BUNDLE_ID}</string>
@@ -842,5 +873,17 @@ mod tests {
         assert!(u.contains("ExecStart=\"/Users/x/.cargo/bin/sdrive\" \"--auth\" \"own\""));
         assert!(u.contains("\"/Users/x/SynologyDriveTest/sync a&b\""));
         assert!(u.contains("Restart=always"));
+    }
+    #[test]
+    fn big_logs_are_rotated() {
+        let dir = std::env::temp_dir().join(format!("sdrive-rot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("a.log");
+        std::fs::write(&log, vec![b'x'; 100]).unwrap();
+        assert!(!rotate_log(&log, 200).unwrap());
+        assert!(rotate_log(&log, 50).unwrap());
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert_eq!(std::fs::metadata(dir.join("a.log.1")).unwrap().len(), 100);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

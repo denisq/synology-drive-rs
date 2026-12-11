@@ -1,0 +1,23 @@
+# Compiles the Finder sidebar symbol (assets/symbol) into Assets.car with Xcode's actool, so
+# building SDrive needs no Xcode. Download the artifact and commit it as assets/symbol/Assets.car.
+name: symbol
+on:
+  workflow_dispatch:
+  push:
+    paths: ["assets/symbol/Assets.xcassets/**", ".github/workflows/symbol.yml"]
+jobs:
+  actool:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p out
+          xcrun actool assets/symbol/Assets.xcassets --compile out --platform macosx \
+            --minimum-deployment-target 15.0 --output-partial-info-plist out/partial.plist \
+            --output-format human-readable-text --warnings --errors
+          ls -la out
+          xcrun assetutil --info out/Assets.car | head -60
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Assets.car
+          path: out/Assets.car

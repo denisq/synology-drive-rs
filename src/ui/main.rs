@@ -342,6 +342,8 @@ fn task_state(t: &TaskView) -> (&'static str, Health) {
     };
     if spec.paused {
         ("Paused", Health::Paused)
+    } else if needs_login(&t.last_error) {
+        ("Logged out", Health::Problem)
     } else if !t.last_error.is_empty() {
         ("Problem", Health::Problem)
     } else if !t.running {
@@ -441,6 +443,81 @@ mod about {
         std::mem::forget(target);
         DONE.store(true, Ordering::Relaxed);
     }
+}
+
+/// Opening SDrive while it already runs (Finder, Launchpad, Spotlight, `open -a`) makes macOS
+/// send the app delegate `applicationShouldHandleReopen:hasVisibleWindows:`. winit's delegate
+/// does not answer it, so add the method at run time: it brings the hidden window back.
+#[cfg(target_os = "macos")]
+mod reopen {
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+    use objc2::{MainThreadMarker, sel};
+    use objc2_app_kit::NSApplication;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static ASKED: AtomicBool = AtomicBool::new(false);
+    static CTX: OnceLock<eframe::egui::Context> = OnceLock::new();
+
+    unsafe extern "C-unwind" fn should_handle_reopen(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _app: *mut AnyObject,
+        _visible: Bool,
+    ) -> Bool {
+        ASKED.store(true, Ordering::Relaxed);
+        if let Some(c) = CTX.get() {
+            c.request_repaint();
+        }
+        Bool::YES
+    }
+
+    pub fn install(ctx: &eframe::egui::Context) {
+        if CTX.get().is_some() {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let Some(delegate) = NSApplication::sharedApplication(mtm).delegate() else {
+            return;
+        };
+        let _ = CTX.set(ctx.clone());
+        let obj: &AnyObject = unsafe { &*(objc2::rc::Retained::as_ptr(&delegate) as *const AnyObject) };
+        let cls = obj.class() as *const AnyClass as *mut AnyClass;
+        let types: &std::ffi::CStr = if cfg!(target_arch = "aarch64") {
+            c"B@:@B"
+        } else {
+            c"c@:@c"
+        };
+        type Handler = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool;
+        let imp = unsafe { std::mem::transmute::<Handler, Imp>(should_handle_reopen as Handler) };
+        unsafe {
+            objc2::ffi::class_addMethod(
+                cls,
+                sel!(applicationShouldHandleReopen:hasVisibleWindows:),
+                imp,
+                types.as_ptr(),
+            );
+        }
+    }
+
+    /// True once after each reopen request.
+    pub fn take() -> bool {
+        ASKED.swap(false, Ordering::Relaxed)
+    }
+}
+
+/// Errors that mean the NAS session is gone: the task needs "Log In Again".
+fn needs_login(err: &str) -> bool {
+    [
+        "(0x4001)",
+        "(0x4002)",
+        "(0x4003)",
+        "invalid session",
+        "session expired",
+        "no saved login",
+    ]
+    .iter()
+    .any(|k| err.contains(k))
 }
 
 /// A local path as people read it: `~/…` under the home folder.
@@ -826,6 +903,8 @@ struct App {
     quitting: bool,
     /// The window is on screen (we hide it rather than close it). Drives the Dock icon.
     shown: bool,
+    /// Started with `--hidden` (at login): hide the window once eframe has shown it.
+    hide_at_start: bool,
     logo: Option<egui::TextureHandle>,
 }
 
@@ -912,6 +991,7 @@ impl App {
             },
             quitting: false,
             shown: true,
+            hide_at_start: false,
             logo: eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon_256.png"))
                 .ok()
                 .map(|d| {
@@ -925,6 +1005,15 @@ impl App {
         }
         if start == "add" {
             app.add = Some(AddForm::new(None));
+        }
+        if std::env::args().any(|a| a == "--hidden") {
+            if app.tray.is_some() {
+                app.shown = false;
+                app.hide_at_start = true;
+            } else {
+                // No menu-bar icon to open it from: show the window after all.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            }
         }
         app
     }
@@ -1161,6 +1250,36 @@ impl App {
                         });
                     if !t.last_error.is_empty() {
                         ui.label(RichText::new(&t.last_error).color(p.red));
+                    }
+                    if needs_login(&t.last_error) {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("The NAS ended this connection's session.").color(p.text2));
+                            if ui.button(with_icon(ph::ARROWS_CLOCKWISE, "Log In Again…")).clicked() {
+                                let name = if spec.nas.is_empty() {
+                                    "default".to_owned()
+                                } else {
+                                    spec.nas.clone()
+                                };
+                                let account = self
+                                    .snap
+                                    .lock()
+                                    .unwrap()
+                                    .connections
+                                    .iter()
+                                    .find(|(n, _)| *n == name)
+                                    .map(|(_, a)| a.clone())
+                                    .unwrap_or_default();
+                                let f = &mut self.login;
+                                if let Some((u, h)) = account.split_once('@') {
+                                    f.user = u.to_owned();
+                                    f.host = h.rsplit_once(':').map(|x| x.0).unwrap_or(h).to_owned();
+                                }
+                                f.name = name;
+                                f.password.clear();
+                                f.fixed_name = true;
+                                f.open = true;
+                            }
+                        });
                     }
                     let local = spec.local.display().to_string();
                     ui.add_space(2.0);
@@ -2239,6 +2358,12 @@ impl eframe::App for App {
     /// Runs before every frame and, while the window is hidden, on each repaint request (the
     /// 2 s refresh and menu clicks), so the menu-bar icon stays live with no window open.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(target_os = "macos")]
+        if reopen::take() {
+            self.shown = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         let Some(t) = self.tray.as_mut() else { return };
         let snap = self.snap.lock().unwrap().clone();
         t.update(&snap);
@@ -2258,9 +2383,17 @@ impl eframe::App for App {
         // A Dock icon and Cmd-Tab entry while the window is open, like a normal app; menu bar
         // only once it is closed. Frames keep running while hidden, so follow our own flag
         // rather than "no close request this frame".
+        if self.hide_at_start {
+            // eframe shows the window after its first frame whatever `with_visible` said.
+            self.hide_at_start = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         set_dock_icon(self.shown);
         #[cfg(target_os = "macos")]
-        about::install();
+        {
+            about::install();
+            reopen::install(&ctx);
+        }
         ctx.request_repaint_after(Duration::from_secs(2));
         if let Some(r) = self.action.lock().unwrap().take() {
             self.toast = Some(match r {
@@ -2309,9 +2442,12 @@ impl eframe::App for App {
 }
 
 fn main() {
+    // `--hidden` (the login item): start in the menu bar only, like other sync apps.
+    let hidden = std::env::args().any(|a| a == "--hidden");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SDrive")
+            .with_visible(!hidden)
             .with_inner_size([980.0, 640.0])
             .with_min_inner_size([760.0, 480.0])
             .with_icon(Arc::new(

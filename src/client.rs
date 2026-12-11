@@ -391,14 +391,13 @@ impl Client {
             let mut src: Box<dyn Read> = Box::new(file);
             // Debug builds only: SDRIVE_TEST_CUT=N breaks the first attempt after N bytes.
             #[cfg(debug_assertions)]
-            if attempt == 0 {
-                if let Some(n) = std::env::var("SDRIVE_TEST_CUT")
+            if attempt == 0
+                && let Some(n) = std::env::var("SDRIVE_TEST_CUT")
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
-                {
-                    let cut = std::io::Read::chain(src.take(n), std::io::Read::take(BrokenPipe, 1));
-                    src = Box::new(cut);
-                }
+            {
+                let cut = std::io::Read::chain(src.take(n), std::io::Read::take(BrokenPipe, 1));
+                src = Box::new(cut);
             }
             match self.ch.request_with_body(scmd::REQUEST, &header, &body, &mut src) {
                 Ok(r) => {

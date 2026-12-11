@@ -432,6 +432,7 @@ fn parse_u8(s: &str) -> Result<u8, String> {
 
 fn main() {
     let cli = Cli::parse();
+    synology_drive_rs::service::spawn_log_rotation();
     let code = match run(&cli) {
         Ok(code) => code,
         Err(e) => {
@@ -2048,7 +2049,8 @@ fn app_cmd(cmd: &AppCmd) -> Result<i32> {
             let exe = service::make_app_bundle(&me)?;
             let app = service::app_path();
             let has_ui = exe.with_file_name("sdrive-ui").exists();
-            if *open_at_login {
+            if *open_at_login || (!*no_open_at_login && service::login_item_path().exists()) {
+                // Also refreshes an existing login item (its arguments may have changed).
                 service::set_open_at_login(true)?;
             } else if *no_open_at_login {
                 service::set_open_at_login(false)?;
