@@ -266,16 +266,46 @@ impl StateDb {
             rusqlite::params![unix_secs(SystemTime::now()) as i64, line],
         );
         let _ = self.db.execute(
-            "DELETE FROM recent WHERE rowid <= (SELECT max(rowid) FROM recent) - 200",
+            "DELETE FROM recent WHERE rowid NOT IN (SELECT rowid FROM recent ORDER BY ts DESC, rowid DESC LIMIT 200)",
             [],
         );
+    }
+
+    /// Fill an empty history once (from the agent log written before history existed).
+    pub fn seed_recent(&self, entries: &[(u64, String)]) -> Result<()> {
+        if self.meta("recent_seeded")?.is_some() {
+            return Ok(());
+        }
+        // Only what happened before the first recorded change.
+        let first: Option<i64> = self.db.query_row("SELECT min(ts) FROM recent", [], |r| r.get(0))?;
+        let before = first.map_or(u64::MAX, |t| t as u64);
+        {
+            // Log times are rounded to the minute: skip lines already recorded around then.
+            let known = |ts: u64, line: &str| -> bool {
+                self.db
+                    .query_row(
+                        "SELECT count(*) FROM recent WHERE line = ?1 AND abs(ts - ?2) < 120",
+                        rusqlite::params![line, ts as i64],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                    > 0
+            };
+            for (ts, line) in entries.iter().filter(|(ts, l)| *ts <= before && !known(*ts, l)) {
+                self.db.execute(
+                    "INSERT INTO recent(ts, line) VALUES (?1, ?2)",
+                    rusqlite::params![*ts as i64, line],
+                )?;
+            }
+        }
+        self.set_meta("recent_seeded", "1")
     }
 
     /// Newest first: (unix time, line).
     pub fn recent(&self, limit: usize) -> Result<Vec<(u64, String)>> {
         let mut st = self
             .db
-            .prepare("SELECT ts, line FROM recent ORDER BY rowid DESC LIMIT ?1")?;
+            .prepare("SELECT ts, line FROM recent ORDER BY ts DESC, rowid DESC LIMIT ?1")?;
         let rows = st
             .query_map([limit as i64], |r| {
                 Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?))
@@ -656,7 +686,9 @@ impl Mirror<'_> {
     }
 
     pub(crate) fn log(&self, s: &str) {
-        self.db.add_recent(s);
+        if crate::recent::parse(0, s, Path::new("")).is_some() {
+            self.db.add_recent(s);
+        }
         if self.verbose {
             eprintln!("{s}");
         }

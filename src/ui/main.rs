@@ -185,8 +185,8 @@ struct TaskView {
     last_result: String,
     last_error: String,
     files: u64,
-    /// Newest first: (unix time, `get     a.txt  (…)`).
-    recent: Vec<(u64, String)>,
+    /// Newest first.
+    recent: Vec<synology_drive_rs::recent::Change>,
 }
 
 #[derive(Clone, Default)]
@@ -195,13 +195,13 @@ struct Snapshot {
     tasks: Vec<TaskView>,
 }
 
-type StateRow = (Option<u64>, Option<u64>, String, String, u64, Vec<(u64, String)>);
+type StateRow = (Option<u64>, Option<u64>, String, String, u64);
 
 /// Read a pair's state database without writing to it.
 fn read_state(local: &Path) -> StateRow {
     let db = local.join(".sdrive/state.sqlite");
     let Ok(c) = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return (None, None, String::new(), String::new(), 0, Vec::new());
+        return (None, None, String::new(), String::new(), 0);
     };
     let meta = |k: &str| -> String {
         c.query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| r.get::<_, String>(0))
@@ -210,20 +210,12 @@ fn read_state(local: &Path) -> StateRow {
     let files: i64 = c
         .query_row("SELECT count(*) FROM files WHERE is_dir = 0", [], |r| r.get(0))
         .unwrap_or(0);
-    let recent = c
-        .prepare("SELECT ts, line FROM recent ORDER BY rowid DESC LIMIT 20")
-        .and_then(|mut st| {
-            st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)))?
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .unwrap_or_default();
     (
         meta("last_check").parse().ok(),
         meta("last_sync").parse().ok(),
         meta("last_result"),
         meta("last_error"),
         files as u64,
-        recent,
     )
 }
 
@@ -234,7 +226,8 @@ fn load_snapshot() -> Snapshot {
         let AgentState {
             loaded, running, pid, ..
         } = service::state(&spec.label);
-        let (last_check, last_sync, last_result, last_error, files, recent) = read_state(&spec.local);
+        let (last_check, last_sync, last_result, last_error, files) = read_state(&spec.local);
+        let recent = synology_drive_rs::recent::read(&spec.local, 100);
         tasks.push(TaskView {
             spec: Some(spec),
             running,
@@ -528,6 +521,8 @@ struct App {
     confirm_remove: Option<ServiceSpec>,
     login: LoginForm,
     activity_label: Option<String>,
+    /// Activity page: the raw agent log instead of the list of changes.
+    activity_log: bool,
     activity_text: String,
     activity_at: Option<Instant>,
     official: Shared<Option<Result<String, String>>>,
@@ -599,6 +594,7 @@ impl App {
             confirm_remove: None,
             login,
             activity_label: None,
+            activity_log: false,
             activity_text: String::new(),
             activity_at: None,
             official: Arc::new(Mutex::new(None)),
@@ -790,6 +786,7 @@ impl App {
                         if ui.button("☰ Log").clicked() {
                             self.activity_label = Some(spec.label.clone());
                             self.activity_at = None;
+                            self.activity_log = true;
                             self.page = Page::Activity;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -814,23 +811,25 @@ impl App {
 
     fn activity_page(&mut self, ui: &mut egui::Ui) {
         let snap = self.snap.lock().unwrap().clone();
-        ui.heading(RichText::new("Activity").strong());
+        let p = pal(ui);
+        ui.horizontal(|ui| {
+            ui.heading(RichText::new("Activity").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(&mut self.activity_log, true, "Technical log");
+                ui.selectable_value(&mut self.activity_log, false, "Recent changes");
+            });
+        });
         if snap.tasks.is_empty() {
             ui.label("No sync tasks.");
             return;
         }
-        if self.activity_label.is_none() {
-            self.activity_label = snap
-                .tasks
-                .first()
-                .and_then(|t| t.spec.as_ref())
-                .map(|s| s.label.clone());
-        }
-        let current = self.activity_label.clone().unwrap_or_default();
-        let name_of = |label: &str| {
-            snap.tasks
+        let specs: Vec<&ServiceSpec> = snap.tasks.iter().filter_map(|t| t.spec.as_ref()).collect();
+        let name_of = |label: &str| -> String {
+            if label.is_empty() {
+                return "All sync tasks".into();
+            }
+            specs
                 .iter()
-                .filter_map(|t| t.spec.as_ref())
                 .find(|s| s.label == label)
                 .map(|s| {
                     format!(
@@ -841,29 +840,103 @@ impl App {
                 })
                 .unwrap_or_default()
         };
+        if self.activity_log && self.activity_label.as_deref().is_none_or(str::is_empty) {
+            self.activity_label = specs.first().map(|s| s.label.clone());
+        }
+        let current = self.activity_label.clone().unwrap_or_default();
         egui::ComboBox::from_id_salt("activity_task")
             .width(520.0)
             .selected_text(name_of(&current))
             .show_ui(ui, |ui| {
-                for s in snap.tasks.iter().filter_map(|t| t.spec.as_ref()) {
+                if !self.activity_log && ui.selectable_label(current.is_empty(), name_of("")).clicked() {
+                    self.activity_label = Some(String::new());
+                }
+                for s in &specs {
                     if ui.selectable_label(s.label == current, name_of(&s.label)).clicked() {
                         self.activity_label = Some(s.label.clone());
                         self.activity_at = None;
                     }
                 }
             });
-        if self.activity_at.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
-            self.activity_text = service::tail_log(&current, 300).unwrap_or_else(|e| format!("{e:#}"));
-            self.activity_at = Some(Instant::now());
-        }
         ui.add_space(6.0);
+        if self.activity_log {
+            if self.activity_at.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                self.activity_text = service::tail_log(&current, 300).unwrap_or_else(|e| format!("{e:#}"));
+                self.activity_at = Some(Instant::now());
+            }
+            card_frame(ui).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&self.activity_text).monospace().size(12.0)).wrap());
+                    });
+            });
+            return;
+        }
+        // Recent changes, newest first, across the selected task(s).
+        let mut changes: Vec<(&ServiceSpec, &synology_drive_rs::recent::Change)> = snap
+            .tasks
+            .iter()
+            .filter_map(|t| t.spec.as_ref().map(|s| (s, &t.recent)))
+            .filter(|(s, _)| current.is_empty() || s.label == current)
+            .flat_map(|(s, r)| r.iter().map(move |c| (s, c)))
+            .collect();
+        changes.sort_by_key(|(_, c)| std::cmp::Reverse(c.ts));
         card_frame(ui).show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(&self.activity_text).monospace().size(12.0)).wrap());
-                });
+            ui.set_width(ui.available_width() - 2.0);
+            if changes.is_empty() {
+                ui.label(RichText::new("Nothing synced yet. Changed files will be listed here.").color(p.text2));
+                return;
+            }
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for (i, (spec, c)) in changes.iter().enumerate() {
+                    use synology_drive_rs::recent::Kind;
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    let color = match c.kind {
+                        Kind::Conflict => p.orange,
+                        Kind::Trashed | Kind::RemovedOnNas => p.red,
+                        Kind::Downloaded | Kind::MovedHere | Kind::FolderCreatedHere => p.accent,
+                        _ => p.green,
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(c.kind.arrow()).size(18.0).color(color));
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(c.name()).strong());
+                                ui.label(RichText::new(c.kind.label()).color(color).size(12.0));
+                            });
+                            let task = spec
+                                .local
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let mut where_ = if c.folder().is_empty() {
+                                task
+                            } else {
+                                format!("{task}/{}", c.folder())
+                            };
+                            if let Some(f) = &c.from {
+                                where_ = format!("{where_}  ·  was {f}");
+                            }
+                            if !c.detail.is_empty() {
+                                where_ = format!("{where_}  ·  {}", c.detail);
+                            }
+                            ui.label(RichText::new(where_).size(12.0).color(p.text2));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(path) = c.local_path().filter(|p| p.exists())
+                                && ui.small_button("Show in Finder").clicked()
+                            {
+                                let _ = Command::new("open").arg("-R").arg(&path).spawn();
+                            }
+                            ui.label(RichText::new(ago(Some(c.ts))).size(12.0).color(p.text2));
+                        });
+                    });
+                }
+            });
         });
     }
 
@@ -1241,6 +1314,18 @@ impl App {
             T::ResumeAll => each("resume", true),
             T::OpenFolder(p) => {
                 let _ = Command::new("open").arg(p).spawn();
+                Vec::new()
+            }
+            T::Reveal(p) => {
+                let _ = Command::new("open").arg("-R").arg(p).spawn();
+                Vec::new()
+            }
+            T::Activity => {
+                self.page = Page::Activity;
+                self.activity_log = false;
+                self.activity_label = Some(String::new());
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 Vec::new()
             }
             T::Quit => {

@@ -181,6 +181,13 @@ enum Cmd {
         #[command(flatten)]
         filter: FilterArgs,
     },
+    /// What the background syncs changed lately, file by file (newest first).
+    Recent {
+        /// Only this sync folder (default: all background syncs).
+        local: Option<std::path::PathBuf>,
+        #[arg(short = 'n', long, default_value_t = 20)]
+        lines: usize,
+    },
     /// Install ~/Applications/sdrive.app: the menu-bar app plus the background agent (macOS).
     App {
         #[command(subcommand)]
@@ -631,6 +638,7 @@ fn run(cli: &Cli) -> Result<i32> {
         ),
         Cmd::Service { cmd } => service_cmd(cli, cmd),
         Cmd::App { cmd } => app_cmd(cmd),
+        Cmd::Recent { local, lines } => recent_cmd(cli, local.as_deref(), *lines),
         Cmd::Mkdir { path } => {
             let mut c = connect_for_writes(cli)?;
             let p = drive_path(path);
@@ -1548,6 +1556,44 @@ struct PassResult {
     failed: usize,
 }
 
+fn recent_cmd(cli: &Cli, local: Option<&std::path::Path>, n: usize) -> Result<i32> {
+    use synology_drive_rs::{recent, service};
+    let locals: Vec<std::path::PathBuf> = match local {
+        Some(l) => vec![absolute(l)?],
+        None => service::registry()?.into_values().map(|s| s.local).collect(),
+    };
+    let changes = recent::read_all(locals.iter().map(|p| p.as_path()), n);
+    if cli.json {
+        return print_json(&json!(changes)).map(|_| EXIT_OK);
+    }
+    if changes.is_empty() {
+        eprintln!("no changes recorded yet");
+    }
+    for c in &changes {
+        let task = c
+            .local
+            .file_name()
+            .map(|x| x.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut line = format!(
+            "{}  {} {:<42} {}/{}",
+            fmt::utc(c.ts),
+            c.kind.arrow(),
+            c.kind.label(),
+            task,
+            c.path
+        );
+        if let Some(f) = &c.from {
+            line.push_str(&format!("  (was {f})"));
+        }
+        if !c.detail.is_empty() {
+            line.push_str(&format!("  ({})", c.detail));
+        }
+        println!("{line}");
+    }
+    Ok(EXIT_OK)
+}
+
 fn app_cmd(cmd: &AppCmd) -> Result<i32> {
     use synology_drive_rs::service;
     match cmd {
@@ -1856,6 +1902,16 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
     } else {
         poll
     };
+    // History for the app and `sdrive recent`, recovered once from this agent's older log.
+    if o.watch
+        && dest.join(mirror::STATE_DIR).exists()
+        && let Ok(d) = StateDb::open(&dest)
+        && let Ok(log) = std::fs::read_to_string(synology_drive_rs::service::log_path(
+            &synology_drive_rs::service::label_for(&dest),
+        ))
+    {
+        let _ = d.seed_recent(&synology_drive_rs::recent::from_log(&log));
+    }
     eprintln!(
         "[{}] watching {} <-> {} ({}){}",
         ts(),

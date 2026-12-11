@@ -16,6 +16,10 @@ pub enum TrayAction {
     PauseAll,
     ResumeAll,
     OpenFolder(PathBuf),
+    /// Show a synced file in Finder.
+    Reveal(PathBuf),
+    /// Open the app on the Activity page.
+    Activity,
     Quit,
 }
 
@@ -37,32 +41,12 @@ fn load_icon(alert: bool) -> Option<Icon> {
     Icon::from_rgba(d.rgba, d.width, d.height).ok()
 }
 
-/// `get     Books/a.txt  (140K, new on server)` -> ("↓", "a.txt").
-pub fn describe(line: &str) -> (&'static str, String) {
-    let (verb, rest) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-    let rest = rest.trim_start();
-    let (arrow, path) = match verb {
-        "get" => ("↓", rest),
-        "put" => ("↑", rest),
-        "trash" => ("✕", rest),
-        "move" => ("→", rest),
-        "mkdir" => ("+", rest),
-        "server" => ("↑", rest.split_once(' ').map(|x| x.1).unwrap_or(rest)),
-        "CONFLICT" => ("⚠", rest.split(':').next().unwrap_or(rest)),
-        _ => ("•", rest),
-    };
-    let path = path.split("  (").next().unwrap_or(path);
-    // For moves show the new name.
-    let path = path.rsplit(" -> ").next().unwrap_or(path).trim_end_matches('/');
-    let name = path.rsplit('/').next().unwrap_or(path).to_owned();
-    (arrow, name)
-}
-
 /// Text lines of the menu, newest change first.
 struct Model {
     status: String,
     alert: bool,
-    recent: Vec<String>,
+    /// (menu text, file to reveal).
+    recent: Vec<(String, Option<PathBuf>)>,
     any_tasks: bool,
     all_paused: bool,
     folders: Vec<(String, PathBuf)>,
@@ -91,20 +75,21 @@ fn model(snap: &Snapshot) -> Model {
     } else {
         format!("Up to date · checked {}", ago(last_check))
     };
-    let mut recent: Vec<(u64, String)> = Vec::new();
-    for (t, s) in &specs {
-        let task = s
-            .local
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        for (ts, line) in &t.recent {
-            let (arrow, name) = describe(line);
-            recent.push((*ts, format!("{arrow}  {name}    {task} · {}", ago(Some(*ts)))));
-        }
-    }
-    recent.sort_by_key(|r| std::cmp::Reverse(r.0));
-    let recent = recent.into_iter().take(8).map(|r| r.1).collect();
+    let mut all: Vec<&synology_drive_rs::recent::Change> = specs.iter().flat_map(|(t, _)| t.recent.iter()).collect();
+    all.sort_by_key(|c| std::cmp::Reverse(c.ts));
+    let recent = all
+        .into_iter()
+        .take(10)
+        .map(|c| {
+            let task = c
+                .local
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let text = format!("{}  {}    {} · {}", c.kind.arrow(), c.name(), task, ago(Some(c.ts)));
+            (text, c.local_path().filter(|p| p.exists()))
+        })
+        .collect();
     let folders = specs
         .iter()
         .take(6)
@@ -182,10 +167,11 @@ impl Tray {
         if m.recent.is_empty() {
             add("No changes synced yet", false, None);
         } else {
-            add("Recent changes", false, None);
-            for r in &m.recent {
-                add(r, false, None);
+            add("Recent changes (click to show in Finder)", false, None);
+            for (text, path) in &m.recent {
+                add(text, path.is_some(), path.clone().map(TrayAction::Reveal));
             }
+            add("All recent changes…", true, Some(TrayAction::Activity));
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
         add("Sync Now", m.any_tasks && !m.all_paused, Some(TrayAction::SyncAll));
@@ -217,26 +203,5 @@ impl Tray {
             }
         }
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::describe;
-
-    #[test]
-    fn lines_are_described() {
-        assert_eq!(
-            describe("get     Books/a.txt  (140K, new on server)"),
-            ("↓", "a.txt".into())
-        );
-        assert_eq!(describe("put     b.txt  (new locally)"), ("↑", "b.txt".into()));
-        assert_eq!(describe("move    a/x -> b/y"), ("→", "y".into()));
-        assert_eq!(describe("server  mv a -> c/d"), ("↑", "d".into()));
-        assert_eq!(describe("mkdir   new/"), ("+", "new".into()));
-        assert_eq!(
-            describe("CONFLICT n.txt: both changed; local copy kept as n (conflict).txt"),
-            ("⚠", "n.txt".into())
-        );
     }
 }

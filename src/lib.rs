@@ -14,6 +14,7 @@ pub mod paths;
 pub mod pobject;
 pub mod profile;
 pub mod quickconnect;
+pub mod recent;
 pub mod service;
 pub mod sync;
 pub mod watch;

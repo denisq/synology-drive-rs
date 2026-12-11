@@ -100,7 +100,8 @@ func appIcon(_ size: CGFloat) -> Data {
 func trayIcon(px: Int, alert: Bool) -> Data {
     bitmap(px, px) {
         let s = CGFloat(px) / 18.0
-        let f = Fit(r: NSRect(x: 2 * s, y: 1 * s, width: 14 * s, height: 16 * s))
+        // System glyphs are ~14 pt tall and mostly strokes; a solid S at 12.5 pt reads the same size.
+        let f = Fit(r: NSRect(x: 3.5 * s, y: 2.75 * s, width: 11 * s, height: 12.5 * s))
         NSColor.black.setFill()
         for band in [topBand, midBand, lowBand] { f.path(band).fill() }
         // Thin cuts along the folds keep the ribbon readable at 18 pt.
@@ -108,7 +109,7 @@ func trayIcon(px: Int, alert: Bool) -> Data {
         for (a, b) in [fold1, fold2] {
             let l = NSBezierPath()
             l.move(to: f.p(a.0, a.1)); l.line(to: f.p(b.0, b.1))
-            l.lineWidth = 0.55 * s
+            l.lineWidth = 0.6 * s
             l.stroke()
         }
         if alert {

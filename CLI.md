@@ -116,6 +116,7 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 
 | command | status | description |
 |---|---|---|
+| `sdrive recent [LOCAL] [-n N]` | **now** | What the background syncs changed, file by file, newest first, in plain words (downloaded, uploaded, moved, deleted, conflict) with the time and reason. The same list is in the app's Activity page (with *Show in Finder*) and the last 10 are in the menu-bar menu. History lives in each pair's state DB (`recent`, newest 200); an agent started on an older pair recovers it once from its log. |
 | `sdrive app install [--open-at-login\|--no-open-at-login]` | **now** | macOS: build `~/Applications/sdrive.app`, one bundle holding the menu-bar app (`sdrive-ui`, the bundle's main program) and the agent (`sdrive`), so both share one Local Network permission. |
 | `sdrive raw ACTION ['{json fields}'] [--cmd HEX]` | now | Send one action from the read-only allow-list and print the reply (secrets redacted). Write actions are refused before connecting. |
 
