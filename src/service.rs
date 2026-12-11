@@ -198,7 +198,8 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
         ui.exists()
     };
     std::fs::write(resources.join("AppIcon.icns"), APP_ICON)?;
-    let has_fp = write_file_provider(&app)?;
+    // Shown by the standard "About SDrive" panel.
+    std::fs::write(resources.join("Credits.html"), CREDITS)?;
     let version = env!("CARGO_PKG_VERSION");
     // A new CFBundleVersion on every install: macOS caches app icons (Dock, Settings, Finder)
     // per bundle version and would otherwise keep showing an old icon.
@@ -207,6 +208,7 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let has_fp = write_file_provider(&app, build_number)?;
     let (main, background_only) = if has_ui {
         ("sdrive-ui", "")
     } else {
@@ -231,6 +233,7 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSUIElement</key><true/>{background_only}
+  <key>NSHumanReadableCopyright</key><string>Open source under the MIT License.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>SDrive syncs your folders with your Synology NAS over the local network.</string>
 </dict>
@@ -244,6 +247,9 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
 
 /// App group shared by the app and its File Provider extension (the extension's documents group).
 pub const APP_GROUP: &str = "group.io.github.denisq.sdrive";
+/// SF Symbol Finder shows next to an on-demand location in its sidebar (a network drive).
+#[cfg(fp_built)]
+const FP_SIDEBAR_SYMBOL: &str = "externaldrive.connected.to.line.below";
 /// Bundle id of the File Provider extension.
 pub const FP_BUNDLE_ID: &str = "io.github.denisq.sdrive.fp";
 
@@ -264,7 +270,7 @@ pub fn fp_host_path() -> PathBuf {
 
 /// Write the extension (`Contents/PlugIns/sdrive-fp.appex`) and its host helper, if built.
 #[allow(unused_variables)]
-fn write_file_provider(app: &Path) -> Result<bool> {
+fn write_file_provider(app: &Path, build_number: u64) -> Result<bool> {
     #[cfg(fp_built)]
     {
         let appex = app.join("Contents/PlugIns/sdrive-fp.appex/Contents");
@@ -278,7 +284,8 @@ fn write_file_provider(app: &Path) -> Result<bool> {
             Ok(())
         };
         write_exe(appex.join("MacOS/sdrive-fp"), FP_EXTENSION)?;
-        // Finder shows the extension's icon next to the on-demand location.
+        // Finder's sidebar shows CFBundleSymbolName (a template symbol) next to the on-demand
+        // location, like Google Drive's; the icns is for System Settings' extension list.
         std::fs::create_dir_all(appex.join("Resources"))?;
         std::fs::write(appex.join("Resources/AppIcon.icns"), APP_ICON)?;
         write_exe(app.join("Contents/MacOS/sdrive-fp-host"), FP_HOST)?;
@@ -295,9 +302,14 @@ fn write_file_provider(app: &Path) -> Result<bool> {
   <key>CFBundleDisplayName</key><string>SDrive</string>
   <key>CFBundleExecutable</key><string>sdrive-fp</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>CFBundleIcons</key>
+  <dict>
+    <key>CFBundlePrimaryIcon</key>
+    <dict><key>CFBundleSymbolName</key><string>{FP_SIDEBAR_SYMBOL}</string></dict>
+  </dict>
   <key>CFBundlePackageType</key><string>XPC!</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>
-  <key>CFBundleVersion</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{build_number}</string>
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>NSExtension</key>
   <dict>
@@ -387,6 +399,15 @@ fn sign_bundle(app: &Path, has_fp: bool) -> Result<()> {
 
 /// The app icon, built by `assets/icon/make_icon.swift`.
 const APP_ICON: &[u8] = include_bytes!("../assets/AppIcon.icns");
+const CREDITS: &str = concat!(
+    r#"<div style="font-family: -apple-system, sans-serif; font-size: 11px; text-align: center">"#,
+    "<p>A small, open-source client for Synology Drive: two-way sync, backups to the NAS, ",
+    "and on-demand files in Finder. Works on the LAN and through QuickConnect.</p>",
+    r#"<p><a href=""#,
+    env!("CARGO_PKG_REPOSITORY"),
+    r#"">github.com/denisq/synology-drive-rs</a></p>"#,
+    "<p>Unofficial; not affiliated with Synology.</p></div>"
+);
 
 /// LaunchAgent that opens the menu-bar app at login (no KeepAlive: "Quit" stays quit).
 pub const LOGIN_ITEM_LABEL: &str = "io.github.denisq.SDrive.app";

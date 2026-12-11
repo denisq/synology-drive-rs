@@ -329,7 +329,7 @@ impl FilterArgs {
 
 #[derive(Subcommand)]
 enum OndemandCmd {
-    /// Show NAS folder REMOTE in Finder (~/Library/CloudStorage/sdrive-NAME), files on demand.
+    /// Show NAS folder REMOTE in Finder (~/Library/CloudStorage/SDrive-NAME), files on demand.
     Enable { name: String, remote: String },
     /// Remove it from Finder (files stay on the NAS).
     Disable { name: String },
@@ -1818,7 +1818,7 @@ fn ondemand_cmd(cli: &Cli, cmd: &OndemandCmd) -> Result<i32> {
 Files download when opened; right-click > Remove Download frees the space.\n\
 Writable inside: {}; read-only elsewhere.\n\
 If Finder says sync is not enabled: System Settings > General > Login Items & Extensions >\n\
-File Providers (the (i) button), switch on \"sdrive\".",
+File Providers (the (i) button), switch on \"SDrive\".",
                 shown(&remote),
                 cfg.write_roots.iter().map(|r| shown(r)).collect::<Vec<_>>().join(", ")
             );

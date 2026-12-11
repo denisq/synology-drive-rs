@@ -76,12 +76,12 @@ func appIcon(_ size: CGFloat) -> Data {
             NSGraphicsContext.restoreGraphicsState()
             NSGradient(starting: from, ending: to)!.draw(in: b, angle: 90)
         }
-        layer(R(560, 215, 300, 594), 70, rgb(12, 108, 233), rgb(30, 130, 245))
-        layer(R(520, 170, 300, 684), 74, rgb(1, 150, 225), rgb(1, 180, 242))
-        layer(R(40, 100, 730, 824), 84, rgb(238, 242, 248), rgb(255, 255, 255))
+        layer(R(640, 160, 300, 704), 70, rgb(12, 108, 233), rgb(30, 130, 245))
+        layer(R(600, 125, 300, 774), 74, rgb(1, 150, 225), rgb(1, 180, 242))
+        layer(R(40, 100, 800, 824), 84, rgb(238, 242, 248), rgb(255, 255, 255))
         NSGraphicsContext.restoreGraphicsState()
         // The S ribbon: teal top band, cyan middle, deep blue bottom.
-        let f = Fit(r: R(190, 230, 470, 565))
+        let f = Fit(r: R(130, 150, 640, 724))
         NSGradient(starting: rgb(0, 198, 191), ending: rgb(16, 219, 212))!.draw(in: f.path(topBand), angle: 0)
         NSGradient(starting: rgb(12, 207, 224), ending: rgb(1, 180, 253))!.draw(in: f.path(midBand), angle: -25)
         NSGradient(starting: rgb(0, 97, 223), ending: rgb(8, 140, 255))!.draw(in: f.path(lowBand), angle: 0)

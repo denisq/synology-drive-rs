@@ -379,6 +379,72 @@ fn set_dock_icon(on: bool) {
     let _ = on;
 }
 
+/// "About SDrive" in the app menu: the standard macOS panel, with the git build instead of the
+/// install timestamp (CFBundleVersion changes on every install so macOS refreshes the icon) and
+/// the credits (a short description and the GitHub link) from `Resources/Credits.html`.
+#[cfg(target_os = "macos")]
+mod about {
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject};
+    use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+    use objc2_app_kit::{
+        NSAboutPanelOptionApplicationVersion, NSAboutPanelOptionVersion, NSApplication,
+    };
+    use objc2_foundation::{NSDictionary, NSString};
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "SDriveAboutTarget"]
+        struct Target;
+
+        impl Target {
+            #[unsafe(method(showAbout:))]
+            fn show_about(&self, _sender: Option<&AnyObject>) {
+                show(self.mtm());
+            }
+        }
+    );
+
+    fn show(mtm: MainThreadMarker) {
+        let version = NSString::from_str(env!("CARGO_PKG_VERSION"));
+        let build = NSString::from_str(&format!("build {}", env!("SDRIVE_BUILD")));
+        let keys = unsafe { [NSAboutPanelOptionApplicationVersion, NSAboutPanelOptionVersion] };
+        let values: [&AnyObject; 2] = [&version, &build];
+        let options = NSDictionary::from_slices(&keys, &values);
+        let app = NSApplication::sharedApplication(mtm);
+        unsafe { app.orderFrontStandardAboutPanelWithOptions(&options) };
+        app.activate();
+    }
+
+    /// Point the app menu's "About" item (added by winit) at `show`. Runs once the menu exists.
+    pub fn install() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static DONE: AtomicBool = AtomicBool::new(false);
+        if DONE.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let app = NSApplication::sharedApplication(mtm);
+        let Some(menu) = app.mainMenu() else { return };
+        let target: Retained<Target> = unsafe { msg_send![Target::alloc(mtm), init] };
+        for top in menu.itemArray().iter() {
+            let Some(sub) = top.submenu() else { continue };
+            for item in sub.itemArray().iter() {
+                if item.action() == Some(sel!(orderFrontStandardAboutPanel:)) {
+                    unsafe {
+                        item.setTarget(Some(&target));
+                        item.setAction(Some(sel!(showAbout:)));
+                    }
+                }
+            }
+        }
+        // Menu items hold their target weakly: keep it for the life of the app.
+        std::mem::forget(target);
+        DONE.store(true, Ordering::Relaxed);
+    }
+}
+
 /// A local path as people read it: `~/…` under the home folder.
 fn tilde(p: &Path) -> String {
     let home = std::env::var("HOME").unwrap_or_default();
@@ -760,6 +826,8 @@ struct App {
     toast: Option<(String, bool, Instant)>,
     tray: Option<tray::Tray>,
     quitting: bool,
+    /// The window is on screen (we hide it rather than close it). Drives the Dock icon.
+    shown: bool,
     logo: Option<egui::TextureHandle>,
 }
 
@@ -845,6 +913,7 @@ impl App {
                 tray::Tray::new(ctx)
             },
             quitting: false,
+            shown: true,
             logo: eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon_256.png"))
                 .ok()
                 .map(|d| {
@@ -1753,7 +1822,7 @@ impl App {
                         ui.add(egui::TextEdit::singleline(&mut f.od_name).hint_text("letters, digits, - or _").desired_width(200.0));
                         ui.end_row();
                     });
-                    ui.label(RichText::new("Needs macOS 15+. The first time, macOS asks you to switch on \"sdrive\" under \
+                    ui.label(RichText::new("Needs macOS 15+. The first time, macOS asks you to switch on \"SDrive\" under \
                         System Settings › General › Login Items & Extensions › File Providers.").size(11.5).color(p.text2));
                     return;
                 }
@@ -2122,6 +2191,7 @@ impl App {
         };
         let runs = match a {
             T::Open => {
+                self.shown = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 Vec::new()
@@ -2141,6 +2211,7 @@ impl App {
                 self.page = Page::Activity;
                 self.activity_log = false;
                 self.activity_label = Some(String::new());
+                self.shown = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 Vec::new()
@@ -2184,11 +2255,14 @@ impl eframe::App for App {
         if self.tray.is_some() && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            set_dock_icon(false);
-        } else {
-            // Window shown: a Dock icon and Cmd-Tab entry, like a normal app, while it is open.
-            set_dock_icon(true);
+            self.shown = false;
         }
+        // A Dock icon and Cmd-Tab entry while the window is open, like a normal app; menu bar
+        // only once it is closed. Frames keep running while hidden, so follow our own flag
+        // rather than "no close request this frame".
+        set_dock_icon(self.shown);
+        #[cfg(target_os = "macos")]
+        about::install();
         ctx.request_repaint_after(Duration::from_secs(2));
         if let Some(r) = self.action.lock().unwrap().take() {
             self.toast = Some(match r {
