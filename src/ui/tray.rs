@@ -212,9 +212,11 @@ impl Tray {
         let mut add = |label: &str, icon: Option<&str>, enabled: bool, action: Option<TrayAction>| {
             let id = match icon.and_then(menu_icon) {
                 Some(img) => {
-                    let item = IconMenuItem::new(label, enabled, None, None);
-                    item.set_icon_templated(Some(img));
+                    let item = IconMenuItem::new(label, enabled, Some(img.clone()), None);
                     let _ = menu.append(&item);
+                    // muda only applies a template icon to items already in a menu: set it after
+                    // appending (set before, it is silently dropped).
+                    item.set_icon_templated(Some(img));
                     item.id().clone()
                 }
                 None => {

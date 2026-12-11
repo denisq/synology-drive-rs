@@ -62,28 +62,26 @@ func appIcon(_ size: CGFloat) -> Data {
         rgb(250, 251, 253).setFill(); tile.fill()
         NSGraphicsContext.restoreGraphicsState()
         NSGradient(starting: rgb(236, 240, 246), ending: rgb(255, 255, 255))!.draw(in: tile, angle: 90)
-        // Stacked pages (colours of Synology Drive's own icon).
-        let cardShadow = NSShadow()
-        cardShadow.shadowColor = rgb(10, 50, 120, 0.22)
-        cardShadow.shadowBlurRadius = 22 * s
-        cardShadow.shadowOffset = NSSize(width: 0, height: -6 * s)
-        func card(_ r: NSRect, _ radius: CGFloat, _ paint: (NSBezierPath) -> Void) {
+        // The tile is the page; two shorter cards behind it peek out on the right, like
+        // stacked pages (colours of Synology Drive's own icon). Everything is clipped to the tile.
+        NSGraphicsContext.saveGraphicsState()
+        tile.addClip()
+        let edgeShadow = NSShadow()
+        edgeShadow.shadowColor = rgb(10, 50, 120, 0.28)
+        edgeShadow.shadowBlurRadius = 16 * s
+        edgeShadow.shadowOffset = NSSize(width: 5 * s, height: 0)
+        func layer(_ r: NSRect, _ radius: CGFloat, _ from: NSColor, _ to: NSColor) {
             let b = NSBezierPath(roundedRect: r, xRadius: radius * s, yRadius: radius * s)
-            NSGraphicsContext.saveGraphicsState(); cardShadow.set(); rgb(255, 255, 255).setFill(); b.fill()
+            NSGraphicsContext.saveGraphicsState(); edgeShadow.set(); from.setFill(); b.fill()
             NSGraphicsContext.restoreGraphicsState()
-            paint(b)
+            NSGradient(starting: from, ending: to)!.draw(in: b, angle: 90)
         }
-        card(R(330, 250, 470, 520), 56) { b in NSGradient(starting: rgb(12, 108, 233), ending: rgb(30, 130, 245))!.draw(in: b, angle: 90) }
-        card(R(290, 225, 470, 570), 56) { b in NSGradient(starting: rgb(1, 150, 225), ending: rgb(1, 175, 240))!.draw(in: b, angle: 90) }
-        card(R(200, 195, 520, 630), 60) { b in
-            rgb(255, 255, 255).setFill(); b.fill()
-            // Spine on the left edge, like a page / document.
-            NSGraphicsContext.saveGraphicsState(); b.addClip()
-            rgb(238, 242, 248).setFill(); NSBezierPath(rect: R(200, 195, 46, 630)).fill()
-            NSGraphicsContext.restoreGraphicsState()
-        }
+        layer(R(560, 215, 300, 594), 70, rgb(12, 108, 233), rgb(30, 130, 245))
+        layer(R(520, 170, 300, 684), 74, rgb(1, 150, 225), rgb(1, 180, 242))
+        layer(R(40, 100, 730, 824), 84, rgb(238, 242, 248), rgb(255, 255, 255))
+        NSGraphicsContext.restoreGraphicsState()
         // The S ribbon: teal top band, cyan middle, deep blue bottom.
-        let f = Fit(r: R(300, 285, 340, 450))
+        let f = Fit(r: R(190, 230, 470, 565))
         NSGradient(starting: rgb(0, 198, 191), ending: rgb(16, 219, 212))!.draw(in: f.path(topBand), angle: 0)
         NSGradient(starting: rgb(12, 207, 224), ending: rgb(1, 180, 253))!.draw(in: f.path(midBand), angle: -25)
         NSGradient(starting: rgb(0, 97, 223), ending: rgb(8, 140, 255))!.draw(in: f.path(lowBand), angle: 0)
