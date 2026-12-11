@@ -200,7 +200,9 @@ Allow-listed in `sdrive` (read-only) and confirmed live unless marked otherwise:
 | `pull_event` | `path`, `sync_id`, `recursive` | `event_list[]`, `next_sync_id` (section 7) |
 | `get_file_info` | `path: "id:<file_id>"` | `node{…}`; with a plain path: `0x7000 "This API must have node id"` |
 | `download` | `path: "id:<file_id>"`, `sync_id: 0`, `file: {offset: 0}` | metadata + content inline (section 6, Download) |
-| `resume_get_token` | same fields as `download` | `resume_token` (32 hex). Tokens are single-use; see Download |
+| `resume_get_token` | no fields (the official client sends none) | `resume_token` (32 hex); see Download, Resume |
+| `resume_download` | `download` fields + `_resume_token` + `file.offset` | like `download`, from `file.offset` on; see Download, Resume |
+| `resume_get_status` | `_resume_token` | `file.offset`: bytes of a broken `resume_upload` the NAS kept |
 | `list_node_locking` | `view_id` | `items[]`, `total` |
 | `list_sync_to_device`, `list_v2`, `list_version`, `get_quota` | see prior art | allow-listed but **not yet exercised** |
 
@@ -211,7 +213,7 @@ A **node** (list entry) has **[live]**: `name`, `path`, `file_type` (`file`/`dir
 `syno_acl_hash`, `share_priv_*`, `privilege` (`read-write`, …), `capabilities{can_read, can_write,
 can_delete, can_rename, can_share, can_sync, can_lock, …}`.
 
-**Write actions** in the binaries **[bin strings]** (sdrive sends only `upload`, `rename` and `remove`, and only under its write roots, see Writes): `upload`,
+**Write actions** in the binaries **[bin strings]** (sdrive sends only `upload`, `resume_upload`, `rename` and `remove`, and only under its write roots, see Writes): `upload`,
 `resume_upload`, `resume_get_token`, `upload_from_dsm`, `batch_remove`, `batch_move`,
 `batch_copy`, `batch_restore`, `restore`, `create`, `update_file_info`, `edit_locking_on_node`,
 `get_and_lock`, `lock_file`, `request_unlock`, `edit_label_on_node`, `edit_star_on_node`, sharing
@@ -241,21 +243,43 @@ Read actions not tried yet: `batch_download`, `list_trash`,
   (~60 files, 0 mismatches); MD5 never matched. Hashing is rsync heritage (`RSRollingChecksum`,
   `rsapi`). `sdrive` checks MD4 while streaming and again in `sdrive verify`.
 - **`file.offset` is ignored** by `download`: the server always sends the whole file.
-- **Resume.** The daemon's resumable path (`DownloadRemoteHandler::GetResumeDownloadToken` /
-  `ContinueResumeDownload`) first sends `resume_get_token` (same fields) and gets a
-  `resume_token`, then repeats the download with `_resume_token` and `file.offset`. Live tries
-  with `resume_download`/`download` + `resume_token` + `file.offset` still returned the whole file.
-  Second round **[live]** (`sdrive debug-resume-probe`, hidden): token from `resume_get_token`, a
-  `download` carrying `resume_token` cut after 1 MiB, reconnect, then `resume_download` with the
-  same token at offset 1 MiB. Immediately: `0x8004`. After 15 s: accepted, but **the whole file**
-  came back (8,000,000 of 8,000,000 bytes), also with `file_offset` (a field name found in the
-  daemon) at the top level and in `file`; the token is single-use (`0xb001` afterwards). Still
-  unknown: the field or framing that makes the server skip ahead (the daemon has
-  `SPROTO_ID_FILE_OFFSET`, `ContinueResumeDownload`, `resume_get_status`, `resume_upload`).
-  A reused token gave `0xb001 "invalid resume_token"`, and repeating with the local file's
-  `file.hash` gave `0x8004 "Repeated download request, are you download hash-mismatch?"`. Byte-level
-  resume is therefore **not working yet**; `sdrive` resumes per file (a `.part` file plus the state
-  DB; completed files are never fetched again).
+- **Resume [live, bin]**: the official sequence (`DownloadRemoteHandler::PrepareDownloadRequest`
+  → `ResumableDownload` → `GetResumeDownloadToken` / `ContinueResumeDownload` → `ResumeDownload`):
+
+  ```json
+  → { "_action": "resume_get_token" }                         ← { "resume_token": "<32 hex>" }
+  → { "_action": "resume_download", "path": "id:<file_id>", "sync_id": 0,
+      "_resume_token": "<token>", "file": { "offset": 0 } }    ← like download
+    … connection drops after N bytes …
+  → (new connection, same request with "file": { "offset": N })  ← only bytes N.. of the file
+  ```
+
+  Tested: cut at 1 MiB of 8 MB, resumed after 0, 10, 30 and 60 s, got exactly the missing
+  6,951,424 bytes, and the joined file matched the original. A process killed at 10 MB of 57 MB
+  and started again continued at 10 MB (MD4 verified). Details that matter:
+  - the key is **`_resume_token`** (leading underscore) and the command **`resume_download`** from
+    the first request on; a token first used by a plain `download` is not resumable;
+  - without `file` (`file.offset`) in the request the reply is metadata only (`body-continue: 0`,
+    no `file.data`);
+  - the token is tied to the transfer that used it: with a **new** token the offset is ignored and
+    the whole file comes back; after the file was sent completely the token is spent (`0xb001
+    "invalid resume_token"`);
+  - `sync_id` equal to the current version gives `0x8004 "Repeated download request"`; `view_id: 1`
+    with an `id:` path gives `0x8001`.
+
+  `sdrive` downloads files of 4 MiB and more this way. The bytes so far stay in
+  `.sdrive/tmp/<file_id>.part` and the token in `<file_id>.resume` (with the version and size it
+  was for), so a retry, or the next run after a restart, asks only for the rest. If the NAS
+  forgot the token (`0xb001`) the file starts over; the size and MD4 checks catch any other
+  mismatch.
+- **Upload resume [live, bin]** (`UploadLocalHandler::StartNewResumeUpload` / `ResumeUpload` /
+  `GetResumeUploadStatus`): `resume_get_token`, then `resume_upload` = the two-frame `upload`
+  request plus `_resume_token`. After a break: `resume_get_status {_resume_token}` returns
+  `file.offset` (the bytes the NAS kept, e.g. exactly 1,048,576 after a cut at 1 MiB), and a new
+  `resume_upload` with `file.offset` and a body holding only the rest completes the file (`size`
+  and `real_size` stay the full size; the NAS's MD4 matched the local file). `sdrive` uploads
+  files of 4 MiB and more this way and resumes up to three times within one upload; a debug
+  build can simulate the break with `SDRIVE_TEST_CUT=<bytes>`.
 - **`0x8004` also appears** when the same file is downloaded again within a few seconds on the same
   session. A retry after a short pause on a new channel succeeds.
 - The server sometimes **closes the TLS connection in the middle of a file** (seen once in
@@ -307,7 +331,7 @@ usual 8-byte header and a header `PObject` with `@proto.body-continue = 1`, then
   last `modify` remained; superseded events are dropped.
 
 Not used yet: `refer: 1` (deduplication: "the server already has this content"), delta
-uploads (`is_delta`, rsync signatures via `synodrive::rsapi`), `resume_upload` with tokens, and
+uploads (`is_delta`, rsync signatures via `synodrive::rsapi`), and
 `bandwidth_check` / `reserve_size` dry runs **[bin symbols, prior]**.
 
 ## 7. Change journal (`sync_id`) and long polling
@@ -401,7 +425,7 @@ reply; it was removed from the allow-list.
 | Paths | `view_id` + path, or `id:<file_id>` | also `/mydrive/...` and `/team-folders/<name>/...` without `view_id` |
 | `get_file_info` | by `view_id` + path | needs `id:<file_id>` ("must have node id") |
 | Content hash field | `hash` | `file_hash`, and it is **MD4** of the content |
-| Download resume | offset/tokens | `file.offset` ignored by `download`; token flow not reproduced yet |
+| Download resume | offset/tokens | `file.offset` ignored by `download`; works with `resume_download` + `_resume_token` (section 6) |
 | Events | typed by `is_removed`, `rename.opt`, `file_op` | `type`: `modify` / `remove` / `move`, with `source`/`destination` |
 | `pull_event` paging | not described | fixed 2000-id windows, loop on `next_sync_id` |
 | `0x8001` | "feature unavailable (alt)" | "access but no entry" = not found |
@@ -415,7 +439,7 @@ reply; it was removed from the allow-list.
 2. Whether a session can be restricted to read-only, and whether the server ties a token to the
    `device_uuid` or `restore_id` (it did not reject a different `device_uuid`).
 3. `long_poll`: verified (section 7). Still open: the meaning of `lock_id` / `option_change_lock_id` and of `notification`.
-4. Byte-level download resume (`resume_get_token` + `resume_download` field layout) and the delta download format.
+4. The delta download format; how long the NAS keeps a resume token (at least 60 s).
 5. Upload delta format (`rsapi` signatures) and the exact deduplication rules.
 6. The meaning of `committer_session_id` (it looks like a Drive client session id; could be used
    to tell "my own change coming back" from foreign changes).

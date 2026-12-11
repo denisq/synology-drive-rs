@@ -1,7 +1,7 @@
 // Renders sdrive's icons to PNG files: a folded-ribbon "S" (design by the project owner,
 // redrawn here as vector shapes so every size stays sharp).
 // usage: swift assets/icon/make_icon.swift <out-dir>
-//   icon_<px>.png                       app icon (white card on stacked teal/blue cards, gradient S)
+//   icon_<px>.png                       app icon (white page on stacked blue cards filling the tile, gradient S)
 //   tray.png / tray@2x.png              menu-bar template icon (black S on transparent)
 //   tray-alert.png / tray-alert@2x.png  the same with an alert dot
 import AppKit
@@ -76,12 +76,14 @@ func appIcon(_ size: CGFloat) -> Data {
             NSGraphicsContext.restoreGraphicsState()
             NSGradient(starting: from, ending: to)!.draw(in: b, angle: 90)
         }
-        layer(R(640, 160, 300, 704), 70, rgb(12, 108, 233), rgb(30, 130, 245))
-        layer(R(600, 125, 300, 774), 74, rgb(1, 150, 225), rgb(1, 180, 242))
-        layer(R(40, 100, 800, 824), 84, rgb(238, 242, 248), rgb(255, 255, 255))
+        // The back card bleeds off the tile's right, top and bottom edges, so the tile itself
+        // never shows: the artwork fills the whole icon shape like other Dock icons.
+        layer(R(560, 40, 460, 944), 70, rgb(12, 108, 233), rgb(30, 130, 245))
+        layer(R(520, 150, 320, 724), 74, rgb(1, 150, 225), rgb(1, 180, 242))
+        layer(R(40, 100, 730, 824), 84, rgb(238, 242, 248), rgb(255, 255, 255))
         NSGraphicsContext.restoreGraphicsState()
         // The S ribbon: teal top band, cyan middle, deep blue bottom.
-        let f = Fit(r: R(130, 150, 640, 724))
+        let f = Fit(r: R(190, 230, 470, 565))
         NSGradient(starting: rgb(0, 198, 191), ending: rgb(16, 219, 212))!.draw(in: f.path(topBand), angle: 0)
         NSGradient(starting: rgb(12, 207, 224), ending: rgb(1, 180, 253))!.draw(in: f.path(midBand), angle: -25)
         NSGradient(starting: rgb(0, 97, 223), ending: rgb(8, 140, 255))!.draw(in: f.path(lowBand), angle: 0)

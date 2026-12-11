@@ -386,10 +386,8 @@ fn set_dock_icon(on: bool) {
 mod about {
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObject};
-    use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
-    use objc2_app_kit::{
-        NSAboutPanelOptionApplicationVersion, NSAboutPanelOptionVersion, NSApplication,
-    };
+    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit::{NSAboutPanelOptionApplicationVersion, NSAboutPanelOptionVersion, NSApplication};
     use objc2_foundation::{NSDictionary, NSString};
 
     define_class!(

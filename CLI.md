@@ -104,7 +104,7 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 
 | command | status | description |
 |---|---|---|
-| `sdrive pull REMOTE LOCAL [--dry-run] [--max-files N] [--max-bytes SIZE]` | **now** | One-way mirror of a server folder into a local **test** folder: full listing, plan, download (MD4-verified while streaming, mtimes set), trash instead of delete, state DB at `LOCAL/.sdrive/state.sqlite`. Re-running only fetches what changed; an interrupted run resumes per file. |
+| `sdrive pull REMOTE LOCAL [--dry-run] [--max-files N] [--max-bytes SIZE]` | **now** | One-way mirror of a server folder into a local **test** folder: full listing, plan, download (MD4-verified while streaming, mtimes set), trash instead of delete, state DB at `LOCAL/.sdrive/state.sqlite`. Re-running only fetches what changed; an interrupted run resumes per file, and files of 4 MiB and more continue from the byte where they stopped. |
 | `sdrive pull … --watch [--interval S]` | **now** | After the mirror, follow the change journal: downloads new/changed files, applies server renames/moves as local renames (no re-download when the local copy is intact), moves server deletions to `LOCAL/.trash/<run>/`. Long poll with an own session (`sdrive login`), polling otherwise. |
 | `sdrive pull … --once` | **now** | Apply only the journal since the saved cursor and exit (fast incremental update for cron). |
 | `sdrive verify LOCAL` | **now** | Re-list the server folder and compare every local file by size, MD4 and mtime. Exit 2 on any difference. |
@@ -126,7 +126,7 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 
 ## Phase-2 safety rules (`pull`)
 
-- Nothing is written to the NAS: `download` and `resume_get_token` are the only additions to the allow-list (the token is a temporary server-side transfer handle; no file changes). `long_poll` is only sent on `sdrive`'s own session.
+- Nothing is written to the NAS: `download`, `resume_get_token`, `resume_download` and `resume_get_status` are the only additions to the allow-list (the token is a temporary server-side transfer handle; no file changes). `long_poll` is only sent on `sdrive`'s own session.
 - The destination must be a sub-folder of `~/SynologyDriveTest/` (override with `--allow-any-dest`). It must be new, empty, or an existing `sdrive` mirror of the **same** remote folder. Anything under `~/Library`, the official client's sync folders and `~/SynologyDrive` is always refused.
 - Nothing is deleted: server deletions, local edits that would be overwritten, and items in the way are moved to `LOCAL/.trash/<run>/`.
 - Limits: `--max-files 2000` and `--max-bytes 2G` by default; the plan is shown and the run refused when it is bigger.

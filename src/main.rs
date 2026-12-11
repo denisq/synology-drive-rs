@@ -205,6 +205,13 @@ enum Cmd {
     },
     /// (Internal) protocol experiments.
     #[command(hide = true)]
+    DebugUploadResumeProbe {
+        local: std::path::PathBuf,
+        path: String,
+        #[arg(default_value_t = 1_048_576)]
+        cut: u64,
+    },
+    #[command(hide = true)]
     DebugResumeProbe {
         path: String,
         #[arg(default_value_t = 1_048_576)]
@@ -730,6 +737,13 @@ fn run(cli: &Cli) -> Result<i32> {
         Cmd::Service { cmd } => service_cmd(cli, cmd),
         Cmd::App { cmd } => app_cmd(cmd),
         Cmd::Ondemand { cmd } => ondemand_cmd(cli, cmd),
+        Cmd::DebugUploadResumeProbe { local, path, cut } => {
+            let mut s = connect_as(cli, AuthSource::Own)?;
+            s.client
+                .allow_writes_under(cli.write_roots.iter().map(|r| drive_path(r)).collect());
+            println!("{}", s.client.upload_resume_probe(&drive_path(path), local, *cut)?);
+            Ok(EXIT_OK)
+        }
         Cmd::DebugResumeProbe { path, cut } => {
             let mut s = connect_as(cli, AuthSource::Own)?;
             let id = s.client.stat(&drive_path(path))?.str_or("file_id", "").to_owned();

@@ -77,7 +77,7 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
   what is really pending, including why the tray counter can be stuck.
 - `pull REMOTE LOCAL`: one-way mirror of a server folder into a local test folder
   (`~/SynologyDriveTest/...`), with `--dry-run`, size/count limits, MD4 verification, server
-  mtimes, a state database, per-file resume after interruption, and nothing ever deleted locally
+  mtimes, a state database, byte-level resume of large files after a dropped connection or a restart (both directions), and nothing ever deleted locally
   (it goes to `.trash`). `--watch` keeps following the server's change journal; `--once` applies it
   once. `verify LOCAL` re-checks a mirror against the server.
 - **Two-way sync** (`sync LOCAL REMOTE`, phase 3): three-way merge, renames kept as renames,
@@ -146,9 +146,9 @@ Useful contributions:
   versions, classic (non-On-demand) sync, Intel Macs, Windows clients' logs.
 - **Confirm or correct PROTOCOL.md**: `sdrive --trace raw <action> '{json}'` prints any
   allow-listed read request and its reply with secrets redacted.
-- **Open questions** (see the end of PROTOCOL.md): byte-level download resume, delta transfers,
+- **Open questions** (see the end of PROTOCOL.md): delta transfers,
   deduplication (`refer`), `lock_id` semantics in long poll, team-folder and shared-with-me sync.
-- **Roadmap** (CLI.md): long-poll + FSEvents instead of polling, resumable uploads, Linux service
+- **Roadmap** (CLI.md): long-poll + FSEvents instead of polling, Linux service
   testing, a small GUI.
 
 Please never post session tokens, `sys.sqlite`, raw logs (they contain your session token in

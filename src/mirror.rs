@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +16,7 @@ use md4::{Digest, Md4};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
-use crate::client::{Client, Event, Node};
+use crate::client::{Client, Event, Node, RESUME_MIN};
 
 pub const STATE_DIR: &str = ".sdrive";
 pub const TRASH_DIR: &str = ".trash";
@@ -622,6 +622,18 @@ impl<W: Write> Md4Writer<W> {
             written: 0,
         }
     }
+    /// Count and hash bytes already on disk (the part of a resumed download kept from before).
+    pub fn absorb(&mut self, mut r: impl io::Read) -> io::Result<()> {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = r.read(&mut buf)?;
+            if n == 0 {
+                return Ok(());
+            }
+            self.hasher.update(&buf[..n]);
+            self.written += n as u64;
+        }
+    }
     pub fn finish(self) -> (W, String) {
         let h = self.hasher.finalize();
         (self.inner, h.iter().map(|b| format!("{b:02x}")).collect())
@@ -705,6 +717,7 @@ impl Mirror<'_> {
     }
 
     fn apply_inner(&mut self, plan: &Plan, out: &mut Outcome, gone_ok: bool) -> Result<()> {
+        clean_tmp(&self.dest);
         for a in &plan.actions {
             let r = match a {
                 Action::Mkdir { rel } => self.mkdir(rel, out),
@@ -817,13 +830,66 @@ impl Mirror<'_> {
         let tmp_dir = self.dest.join(STATE_DIR).join("tmp");
         fs::create_dir_all(&tmp_dir)?;
         let part = tmp_dir.join(format!("{}.part", e.file_id));
-        let file = fs::File::create(&part)?;
+        let ticket = tmp_dir.join(format!("{}.resume", e.file_id));
+        // Large files go through `resume_download`: if the connection drops, the bytes received
+        // so far stay in `.part` and the next attempt (this run's retry, or a later run) asks
+        // only for the rest, with the token the transfer started with (kept in `.resume`).
+        let resumable = e.size >= RESUME_MIN;
+        let kept = if resumable { read_ticket(&ticket, e) } else { None };
+        let offset = match (&kept, fs::metadata(&part)) {
+            (Some(_), Ok(m)) if m.len() > 0 && m.len() < e.size => m.len(),
+            _ => 0,
+        };
+        let token = match kept {
+            Some(t) if offset > 0 => Some(t),
+            _ => {
+                let _ = fs::remove_file(&ticket);
+                let fresh = if resumable {
+                    self.client.resume_token().ok()
+                } else {
+                    None
+                };
+                if let Some(t) = &fresh {
+                    fs::write(&ticket, format!("{t} {} {}\n", e.sync_id, e.size))?;
+                }
+                fresh
+            }
+        };
+        let file = if offset > 0 {
+            fs::OpenOptions::new().append(true).open(&part)?
+        } else {
+            fs::File::create(&part)?
+        };
         let mut w = Md4Writer::new(io::BufWriter::with_capacity(256 * 1024, file));
-        let got = self.client.download_to(&e.file_id, &mut w);
+        if offset > 0 {
+            w.absorb(fs::File::open(&part)?.take(offset))?;
+            eprintln!(
+                "resuming {} at {} of {}",
+                e.rel,
+                crate::fmt::size(offset),
+                crate::fmt::size(e.size)
+            );
+        }
+        let got = match &token {
+            Some(t) => self.client.download_resumable(&e.file_id, t, offset, &mut w),
+            None => self.client.download_to(&e.file_id, &mut w),
+        };
         let got = match got {
             Ok(g) => g,
             Err(err) => {
-                let _ = fs::remove_file(&part);
+                let keep = token.is_some() && !is_gone(&err) && !is_bad_ticket(&err);
+                if keep {
+                    // Whatever arrived goes to disk for the next attempt to continue from.
+                    let _ = w.flush();
+                } else {
+                    drop(w);
+                    let _ = fs::remove_file(&part);
+                    let _ = fs::remove_file(&ticket);
+                    if offset > 0 && is_bad_ticket(&err) {
+                        // The NAS forgot the transfer (token expired): start this file over.
+                        return self.download_once(e, reason, out);
+                    }
+                }
                 return Err(err);
             }
         };
@@ -838,6 +904,7 @@ impl Mirror<'_> {
         };
         if written != got.size || (e.size != got.size && got.sync_id <= e.sync_id) {
             let _ = fs::remove_file(&part);
+            let _ = fs::remove_file(&ticket);
             bail!(
                 "size mismatch: got {written} bytes, server says {} (listing said {})",
                 got.size,
@@ -846,6 +913,7 @@ impl Mirror<'_> {
         }
         if !expected_hash.is_empty() && md4 != expected_hash {
             let _ = fs::remove_file(&part);
+            let _ = fs::remove_file(&ticket);
             bail!("content hash mismatch (MD4 {md4}, server {expected_hash})");
         }
         if !expected_hash.is_empty() {
@@ -858,6 +926,7 @@ impl Mirror<'_> {
             fs::create_dir_all(parent)?;
         }
         fs::rename(&part, &final_path)?;
+        let _ = fs::remove_file(&ticket);
         let l = local_info(&self.dest, &e.rel).context("downloaded file vanished")?;
         // The server may have a newer version than the listing; record what we really got.
         let mut rec = e.clone();
@@ -911,6 +980,35 @@ pub fn is_gone(e: &anyhow::Error) -> bool {
         c.downcast_ref::<crate::channel::ServerError>()
             .is_some_and(|s| s.code == 0x8001)
     })
+}
+
+/// `0xb001 invalid resume_token`: the NAS no longer knows the transfer the token started.
+fn is_bad_ticket(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<crate::channel::ServerError>()
+            .is_some_and(|s| s.code == 0xb001)
+    })
+}
+
+/// The token kept from a broken download, if it was for this same version of the file.
+fn read_ticket(path: &Path, e: &RemoteEntry) -> Option<String> {
+    let s = fs::read_to_string(path).ok()?;
+    let mut it = s.split_whitespace();
+    let (token, sync_id, size) = (it.next()?, it.next()?, it.next()?);
+    (sync_id == e.sync_id.to_string() && size == e.size.to_string() && !token.is_empty()).then(|| token.to_owned())
+}
+
+/// Drop leftovers of downloads that never finished (the file changed or went away since).
+pub(crate) fn clean_tmp(dest: &Path) {
+    let Ok(dir) = fs::read_dir(dest.join(STATE_DIR).join("tmp")) else {
+        return;
+    };
+    let old = SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+    for f in dir.flatten() {
+        if f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < old) {
+            let _ = fs::remove_file(f.path());
+        }
+    }
 }
 
 fn unique(p: PathBuf) -> PathBuf {

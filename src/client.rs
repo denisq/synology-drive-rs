@@ -4,7 +4,7 @@
 //! read-only allow-list below. Upload, delete, move, rename, lock and settings actions exist in
 //! the protocol (see `PROTOCOL.md`) but cannot be sent by this build.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -35,11 +35,26 @@ pub const READ_ONLY_ACTIONS: &[&str] = &[
     // Resumable download: asks the server for a temporary transfer token (no file is changed).
     "resume_get_token",
     "resume_download",
+    // How many bytes of a broken resumable upload the NAS kept (reads transfer state only).
+    "resume_get_status",
 ];
+
+/// A reader that always fails (debug builds: simulates a dropped connection).
+#[cfg(debug_assertions)]
+struct BrokenPipe;
+#[cfg(debug_assertions)]
+impl Read for BrokenPipe {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("simulated broken connection"))
+    }
+}
+
+/// Files from this size on are transferred resumably (one more round trip, for a token).
+pub const RESUME_MIN: u64 = 4 << 20;
 
 /// Actions that change the NAS. Only sent through `Client::write`/`upload`, which require every
 /// path to be inside an explicitly allowed root (see `allow_writes_under`).
-pub const WRITE_ACTIONS: &[&str] = &["upload", "rename", "remove"];
+pub const WRITE_ACTIONS: &[&str] = &["upload", "resume_upload", "rename", "remove"];
 
 /// Allowed only on this CLI's own session, so it never competes with the official client's poller.
 pub const OWN_SESSION_ONLY: &[&str] = &["long_poll"];
@@ -321,23 +336,181 @@ impl Client {
         let hash = crate::mirror::md4_file(local)?;
         let size = meta.len();
         let mtime = meta.modified().map(crate::mirror::unix_secs).unwrap_or(0);
-        let header = self.envelope(
-            "upload",
-            pmap! {
-                "path" => path, "is_dir" => false, "file_type" => "file",
-                "sync_id" => base_sync_id, "max_id" => base_sync_id, "conflict_policy" => conflict_policy,
-                "mtime" => pmap! { "mtime" => mtime },
-                "file" => pmap! {
-                    "size" => size, "real_size" => size, "hash" => hash.as_str(),
-                    "refer" => false, "is_delta" => false,
-                },
+        let fields = pmap! {
+            "path" => path, "is_dir" => false, "file_type" => "file",
+            "sync_id" => base_sync_id, "max_id" => base_sync_id, "conflict_policy" => conflict_policy,
+            "mtime" => pmap! { "mtime" => mtime },
+            "file" => pmap! {
+                "size" => size, "real_size" => size, "hash" => hash.as_str(),
+                "refer" => false, "is_delta" => false,
             },
-        );
+        };
+        if size >= RESUME_MIN
+            && let Ok(token) = self.resume_token()
+        {
+            return self.upload_resumable(path, local, fields, size, &token, &meta);
+        }
+        let header = self.envelope("upload", fields);
         let body = pmap! { "file" => pmap! { "data" => PObject::Binary { len: size } } };
         let mut f = std::fs::File::open(local)?;
         let r = self.ch.request_with_body(scmd::REQUEST, &header, &body, &mut f)?;
         crate::channel::check_error(&r).with_context(|| format!("upload {path} failed"))?;
         Ok(r)
+    }
+
+    /// The official client's resumable upload: `resume_upload` with `_resume_token`. If the
+    /// connection breaks, reconnect, ask `resume_get_status` how many bytes the NAS kept
+    /// (`file.offset`), and send only the rest, a few times with growing pauses.
+    fn upload_resumable(
+        &mut self,
+        path: &str,
+        local: &std::path::Path,
+        mut fields: PObject,
+        size: u64,
+        token: &str,
+        meta: &std::fs::Metadata,
+    ) -> Result<PObject> {
+        use std::io::Seek;
+        fields.insert("_resume_token", token);
+        let mut offset = 0;
+        let mut attempt = 0;
+        loop {
+            let mut f = fields.clone();
+            if offset > 0
+                && let Some(PObject::Map(file)) = match &mut f {
+                    PObject::Map(m) => m.get_mut("file"),
+                    _ => None,
+                }
+            {
+                file.insert("offset".into(), offset.into());
+            }
+            let header = self.envelope("resume_upload", f);
+            let body = pmap! { "file" => pmap! { "data" => PObject::Binary { len: size - offset } } };
+            let mut file = std::fs::File::open(local)?;
+            file.seek(std::io::SeekFrom::Start(offset))?;
+            let mut src: Box<dyn Read> = Box::new(file);
+            // Debug builds only: SDRIVE_TEST_CUT=N breaks the first attempt after N bytes.
+            #[cfg(debug_assertions)]
+            if attempt == 0 {
+                if let Some(n) = std::env::var("SDRIVE_TEST_CUT")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    let cut = std::io::Read::chain(src.take(n), std::io::Read::take(BrokenPipe, 1));
+                    src = Box::new(cut);
+                }
+            }
+            match self.ch.request_with_body(scmd::REQUEST, &header, &body, &mut src) {
+                Ok(r) => {
+                    crate::channel::check_error(&r).with_context(|| format!("upload {path} failed"))?;
+                    return Ok(r);
+                }
+                Err(e) if attempt < 3 => {
+                    attempt += 1;
+                    eprintln!("warning: upload {path} broke: {e:#}; resuming");
+                    std::thread::sleep(std::time::Duration::from_secs([2, 5, 15][attempt - 1]));
+                    self.reconnect()?;
+                    // The file must not have changed in between, or the halves would not match.
+                    let now = std::fs::metadata(local)?;
+                    if now.len() != size || now.modified().ok() != meta.modified().ok() {
+                        bail!("{} changed during the upload; it will be sent again", local.display());
+                    }
+                    let st = self.call("resume_get_status", pmap! { "_resume_token" => token })?;
+                    offset = st.get("file").map(|f| f.u64_or("offset", 0)).unwrap_or(0).min(size);
+                    eprintln!(
+                        "the NAS kept {} of {}; sending the rest",
+                        crate::fmt::size(offset),
+                        crate::fmt::size(size)
+                    );
+                }
+                Err(e) => return Err(e).with_context(|| format!("upload {path} failed")),
+            }
+        }
+    }
+
+    /// Experiment (`sdrive debug-upload-resume-probe`): the official client's resumable upload
+    /// (UploadLocalHandler): `resume_get_token`, `resume_upload` + `_resume_token` broken after
+    /// `cut` bytes of body, `resume_get_status` for the offset the NAS kept, then the rest.
+    pub fn upload_resume_probe(&mut self, path: &str, local: &std::path::Path, cut: u64) -> Result<String> {
+        use std::io::{Read, Seek};
+        struct Cut<R: Read> {
+            inner: R,
+            left: u64,
+        }
+        impl<R: Read> Read for Cut<R> {
+            fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                if self.left == 0 {
+                    return Err(std::io::Error::other("cut on purpose"));
+                }
+                let n = (b.len() as u64).min(self.left) as usize;
+                let n = self.inner.read(&mut b[..n])?;
+                self.left -= n as u64;
+                Ok(n)
+            }
+        }
+        self.check_write_path(path)?;
+        let size = std::fs::metadata(local)?.len();
+        let hash = crate::mirror::md4_file(local)?;
+        let mut out = String::new();
+        let token = self.resume_token()?;
+        let fields = |offset: Option<u64>| {
+            let mut file = pmap! {
+                "size" => size, "real_size" => size, "hash" => hash.as_str(),
+                "refer" => false, "is_delta" => false,
+            };
+            if let Some(o) = offset {
+                file.insert("offset", o);
+            }
+            pmap! {
+                "path" => path, "is_dir" => false, "file_type" => "file",
+                "sync_id" => 0u64, "max_id" => 0u64, "conflict_policy" => "overwrite",
+                "mtime" => pmap! { "mtime" => 0u64 },
+                "_resume_token" => token.clone(),
+                "file" => file,
+            }
+        };
+        let header = self.envelope("resume_upload", fields(None));
+        let body = pmap! { "file" => pmap! { "data" => PObject::Binary { len: size } } };
+        let mut src = Cut {
+            inner: std::fs::File::open(local)?,
+            left: cut,
+        };
+        let first = self.ch.request_with_body(scmd::REQUEST, &header, &body, &mut src);
+        out.push_str(&format!(
+            "first resume_upload: {}\n",
+            match &first {
+                Ok(r) => format!("completed {}", r.to_json()),
+                Err(e) => format!("broken: {e:#}"),
+            }
+        ));
+        self.reconnect()?;
+        let st = self.call("resume_get_status", pmap! { "_resume_token" => token.clone() });
+        let offset = match &st {
+            Ok(r) => {
+                out.push_str(&format!("resume_get_status: {}\n", r.to_json()));
+                r.get("file").map(|f| f.u64_or("offset", 0)).unwrap_or(0)
+            }
+            Err(e) => {
+                out.push_str(&format!("resume_get_status: {e:#}\n"));
+                0
+            }
+        };
+        let mut f = std::fs::File::open(local)?;
+        f.seek(std::io::SeekFrom::Start(offset))?;
+        let header = self.envelope("resume_upload", fields(Some(offset)));
+        let body = pmap! { "file" => pmap! { "data" => PObject::Binary { len: size - offset } } };
+        match self.ch.request_with_body(scmd::REQUEST, &header, &body, &mut f) {
+            Ok(r) => out.push_str(&format!("second resume_upload from {offset}: {}\n", r.to_json())),
+            Err(e) => out.push_str(&format!("second resume_upload from {offset}: {e:#}\n")),
+        }
+        if let Ok(n) = self.stat(path) {
+            out.push_str(&format!(
+                "on the NAS: size {} hash {} (local {size} {hash})\n",
+                n.u64_or("size", n.get("file").map(|f| f.u64_or("size", 0)).unwrap_or(0)),
+                n.str_or("file_hash", n.str_or("hash", "?"))
+            ));
+        }
+        Ok(out)
     }
 
     /// `rename`/`remove` want `view_id` + a view-relative path (Drive paths give 0x7000 "View 0").
@@ -469,102 +642,119 @@ impl Client {
             pmap! { "path" => format!("id:{file_id}"), "sync_id" => 0u64, "file" => pmap! { "offset" => 0u64 } },
             sink,
         )?;
-        let f = r
-            .get("file")
-            .context("download reply has no file (not a regular file?)")?;
-        let len = match f.get("data") {
-            Some(PObject::Binary { len }) | Some(PObject::BinaryEx { len, .. }) => *len,
-            _ => 0,
-        };
-        Ok(Downloaded {
-            size: f.u64_or("size", len),
-            received: len,
-            hash: f.str_or("hash", "").to_owned(),
-            sync_id: r.u64_or("sync_id", 0),
-            path: r.str_or("path", "").to_owned(),
-        })
+        downloaded(&r)
+    }
+
+    /// A single-use token for `download_resumable`. The NAS ties it to the transfer that first
+    /// uses it, so a broken download can continue from where it stopped (with this same token).
+    pub fn resume_token(&mut self) -> Result<String> {
+        let t = self.call("resume_get_token", pmap! {})?;
+        let token = t.str_or("resume_token", "").to_owned();
+        if token.is_empty() {
+            bail!("the NAS gave no resume token");
+        }
+        Ok(token)
+    }
+
+    /// Like `download_to`, but resumable: the content from byte `offset` on, as the official
+    /// client does it (`resume_download` + `_resume_token` + `file.offset`). With a token that
+    /// already carried part of this file the NAS sends only the rest; with a new token it sends
+    /// the whole file whatever the offset, so compare `received` with `size - offset`.
+    pub fn download_resumable(
+        &mut self,
+        file_id: &str,
+        token: &str,
+        offset: u64,
+        sink: &mut dyn Write,
+    ) -> Result<Downloaded> {
+        let r = self.call_sink(
+            "resume_download",
+            pmap! {
+                "path" => format!("id:{file_id}"), "sync_id" => 0u64, "_resume_token" => token.to_owned(),
+                "file" => pmap! { "offset" => offset }
+            },
+            sink,
+        )?;
+        downloaded(&r)
     }
 
     /// Experiment (`sdrive debug resume-probe`): a download with a resume token, cut after
     /// `cut` bytes, then continued with `resume_download` at that offset. Reports what came back.
     pub fn resume_probe(&mut self, file_id: &str, cut: u64) -> Result<String> {
-        struct Cut {
+        // The official client's sequence (DownloadRemoteHandler::ResumableDownload):
+        // `resume_get_token` with no fields, then the transfer as `resume_download` carrying
+        // `_resume_token` and `file.offset`; after a break, the same request with the new offset.
+        // PROBE_OUT: write the two parts there; PROBE_WAIT: seconds between break and resume;
+        // PROBE_FRESH=1: resume with a new token instead of the first one.
+        struct Cut<W: Write> {
+            out: W,
             left: u64,
         }
-        impl Write for Cut {
+        impl<W: Write> Write for Cut<W> {
             fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
                 if self.left == 0 {
                     return Err(std::io::Error::other("cut on purpose"));
                 }
                 let n = (b.len() as u64).min(self.left) as usize;
+                self.out.write_all(&b[..n])?;
                 self.left -= n as u64;
                 Ok(n)
             }
             fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
+                self.out.flush()
             }
         }
+        let env = |k: &str| std::env::var(k).unwrap_or_default();
         let path = format!("id:{file_id}");
         let mut out = String::new();
-        let t = self.call(
-            "resume_get_token",
-            pmap! { "path" => path.clone(), "sync_id" => 0u64, "file" => pmap! { "offset" => 0u64 } },
-        )?;
-        let token = t.str_or("resume_token", "").to_owned();
-        out.push_str(&format!("token: {} chars\n", token.len()));
-        let mut sink = Cut { left: cut };
-        let first = self.call_sink(
-            "download",
-            pmap! { "path" => path.clone(), "sync_id" => 0u64, "resume_token" => token.clone(), "file" => pmap! { "offset" => 0u64 } },
-            &mut sink,
-        );
+        let mut token = || -> Result<String> {
+            Ok(self
+                .call("resume_get_token", pmap! {})?
+                .str_or("resume_token", "")
+                .to_owned())
+        };
+        let t1 = token()?;
+        let req = |token: &str, offset: u64| {
+            pmap! {
+                "path" => path.clone(), "sync_id" => 0u64, "_resume_token" => token.to_owned(),
+                "file" => pmap! { "offset" => offset }
+            }
+        };
+        let dest: Box<dyn Write> = match env("PROBE_OUT").as_str() {
+            "" => Box::new(std::io::sink()),
+            p => Box::new(std::fs::File::create(p)?),
+        };
+        let mut sink = Cut { out: dest, left: cut };
+        let first = self.call_sink("resume_download", req(&t1, 0), &mut sink);
         out.push_str(&format!(
-            "first download: {}\n",
-            match &first {
-                Ok(_) => "completed (not cut)".into(),
-                Err(e) => format!("{e:#}"),
-            }
+            "first: {} after {} bytes\n",
+            if first.is_ok() { "completed" } else { "broken" },
+            cut - sink.left
         ));
+        drop(first);
         self.reconnect()?;
-        let node = self.stat(&path)?;
-        let hash = node.str_or("file_hash", node.str_or("hash", "")).to_owned();
-        let wait: u64 = std::env::var("PROBE_WAIT")
-            .ok()
-            .and_then(|x| x.parse().ok())
-            .unwrap_or(0);
+        let wait: u64 = env("PROBE_WAIT").parse().unwrap_or(0);
         std::thread::sleep(std::time::Duration::from_secs(wait));
-        let variants: Vec<(&str, PObject)> = vec![
-            (
-                "resume_download+file_offset",
-                pmap! { "path" => path.clone(), "sync_id" => 0u64, "resume_token" => token.clone(), "file_offset" => cut, "file" => pmap! { "offset" => cut, "file_offset" => cut } },
-            ),
-            (
-                "resume_download+hash",
-                pmap! { "path" => path.clone(), "sync_id" => 0u64, "resume_token" => token.clone(), "file" => pmap! { "offset" => cut, "hash" => hash.clone() } },
-            ),
-            (
-                "resume_download+_token",
-                pmap! { "path" => path.clone(), "sync_id" => 0u64, "_resume_token" => token.clone(), "file" => pmap! { "offset" => cut } },
-            ),
-        ];
-        for (label, fields) in variants {
-            let action = label.split('+').next().unwrap();
-            let mut counter = Counter::default();
-            let r = self.call_sink(action, fields, &mut counter);
-            let action = label;
-            match r {
-                Ok(r) => out.push_str(&format!(
-                    "{action} at offset {cut}: received {} bytes (file size {}); reply keys {:?}\n",
-                    counter.0,
-                    r.get("file").map(|f| f.u64_or("size", 0)).unwrap_or(0),
-                    r.as_map()
-                        .map(|m| m.keys().cloned().collect::<Vec<_>>())
-                        .unwrap_or_default()
-                )),
-                Err(e) => out.push_str(&format!("{action} at offset {cut}: {e:#}\n")),
-            }
-            self.reconnect()?;
+        let t2 = if env("PROBE_FRESH") == "1" {
+            self.call("resume_get_token", pmap! {})?
+                .str_or("resume_token", "")
+                .to_owned()
+        } else {
+            t1
+        };
+        let mut rest = Cut {
+            out: sink.out,
+            left: u64::MAX,
+        };
+        match self.call_sink("resume_download", req(&t2, cut), &mut rest) {
+            Ok(r) => out.push_str(&format!(
+                "resume at {cut} after {wait} s: {} bytes (file size {})\n",
+                u64::MAX - rest.left,
+                r.get("file").map(|f| f.u64_or("size", 0)).unwrap_or(0),
+            )),
+            Err(e) => out.push_str(&format!("resume at {cut} after {wait} s: {e:#}\n")),
         }
+        rest.flush()?;
         Ok(out)
     }
 
@@ -738,6 +928,23 @@ pub struct Downloaded {
     pub hash: String,
     pub sync_id: u64,
     pub path: String,
+}
+
+fn downloaded(r: &PObject) -> Result<Downloaded> {
+    let f = r
+        .get("file")
+        .context("download reply has no file (not a regular file?)")?;
+    let len = match f.get("data") {
+        Some(PObject::Binary { len }) | Some(PObject::BinaryEx { len, .. }) => *len,
+        _ => 0,
+    };
+    Ok(Downloaded {
+        size: f.u64_or("size", len),
+        received: len,
+        hash: f.str_or("hash", "").to_owned(),
+        sync_id: r.u64_or("sync_id", 0),
+        path: r.str_or("path", "").to_owned(),
+    })
 }
 
 #[derive(Debug, Serialize)]
