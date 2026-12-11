@@ -203,6 +203,13 @@ enum Cmd {
         #[command(subcommand)]
         cmd: OndemandCmd,
     },
+    /// (Internal) protocol experiments.
+    #[command(hide = true)]
+    DebugResumeProbe {
+        path: String,
+        #[arg(default_value_t = 1_048_576)]
+        cut: u64,
+    },
     /// Saved NAS connections (one login each; tasks pick one with --nas).
     Nas {
         #[command(subcommand)]
@@ -723,6 +730,17 @@ fn run(cli: &Cli) -> Result<i32> {
         Cmd::Service { cmd } => service_cmd(cli, cmd),
         Cmd::App { cmd } => app_cmd(cmd),
         Cmd::Ondemand { cmd } => ondemand_cmd(cli, cmd),
+        Cmd::DebugResumeProbe { path, cut } => {
+            let mut s = connect_as(cli, AuthSource::Own)?;
+            let id = s.client.stat(&drive_path(path))?.str_or("file_id", "").to_owned();
+            let id = if id.is_empty() {
+                synology_drive_rs::client::id_string(s.client.stat(&drive_path(path))?.get("file_id"))
+            } else {
+                id
+            };
+            println!("{}", s.client.resume_probe(&id, *cut)?);
+            Ok(EXIT_OK)
+        }
         Cmd::Nas { cmd: NasCmd::List } => {
             let mut rows = Vec::new();
             for name in profile::list_names() {
@@ -1796,7 +1814,7 @@ fn ondemand_cmd(cli: &Cli, cmd: &OndemandCmd) -> Result<i32> {
             host(&["add", name, name, &port.to_string(), "-"], Some(&token))?;
             let home = std::env::var("HOME").unwrap_or_default();
             eprintln!(
-                "{} is now in Finder: {home}/Library/CloudStorage/sdrive-{name} (Locations in the sidebar).\n\
+                "{} is now in Finder: {home}/Library/CloudStorage/SDrive-{name} (Locations in the sidebar).\n\
 Files download when opened; right-click > Remove Download frees the space.\n\
 Writable inside: {}; read-only elsewhere.\n\
 If Finder says sync is not enabled: System Settings > General > Login Items & Extensions >\n\

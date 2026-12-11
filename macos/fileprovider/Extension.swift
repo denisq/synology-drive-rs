@@ -168,7 +168,7 @@ final class Item: NSObject, NSFileProviderItem {
     var capabilities: NSFileProviderItemCapabilities {
         var c: NSFileProviderItemCapabilities = isDir ? [.allowsReading, .allowsContentEnumerating] : [.allowsReading]
         if writable {
-            c.formUnion([.allowsRenaming, .allowsReparenting, .allowsDeleting])
+            c.formUnion([.allowsRenaming, .allowsReparenting, .allowsDeleting, .allowsTrashing])
             c.formUnion(isDir ? [.allowsAddingSubItems] : [.allowsWriting])
         }
         return c
@@ -310,6 +310,18 @@ final class SdriveFileProvider: NSObject, NSFileProviderReplicatedExtension {
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
         let p = Progress(totalUnitCount: 1)
         DispatchQueue.global().async {
+            // Trashed (if the system ever reparents to the trash): delete on the NAS, which puts it
+            // in the Drive recycle bin.
+            if changedFields.contains(.parentItemIdentifier) && item.parentItemIdentifier == .trashContainer {
+                do {
+                    _ = try self.agent.call(["op": "delete", "id": wire(item.itemIdentifier), "base": versionNumber(version)])
+                    completionHandler(item, [], false, nil)
+                } catch {
+                    completionHandler(nil, [], false, mapError(error, item.itemIdentifier))
+                }
+                p.completedUnitCount = 1
+                return
+            }
             var req: [String: Any] = ["op": "modify", "id": wire(item.itemIdentifier), "base": versionNumber(version)]
             if changedFields.contains(.filename) { req["name"] = item.filename }
             if changedFields.contains(.parentItemIdentifier) { req["parent"] = wire(item.parentItemIdentifier) }

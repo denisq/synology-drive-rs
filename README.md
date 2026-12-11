@@ -19,6 +19,14 @@ is blocking the client's File Provider extension. See
 > Server 4.0.4). It comes with **no warranty**. Write commands only touch the folder you allow
 > (`--write-root`, default `home/sdrive-test`), but use them knowingly. Feedback, bug reports and pull requests are very welcome.
 
+<p align="center">
+  <img src="docs/screenshots/tasks.png" width="640" alt="SDrive: sync, backup and on-demand tasks">
+</p>
+
+| Recent changes | NAS connections |
+|---|---|
+| <img src="docs/screenshots/activity.png" width="400" alt="Activity: recent changes"> | <img src="docs/screenshots/connections.png" width="400" alt="NAS connections"> |
+
 ## What works today
 
 ```console

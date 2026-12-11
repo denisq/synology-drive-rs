@@ -245,6 +245,13 @@ Read actions not tried yet: `batch_download`, `list_trash`,
   `ContinueResumeDownload`) first sends `resume_get_token` (same fields) and gets a
   `resume_token`, then repeats the download with `_resume_token` and `file.offset`. Live tries
   with `resume_download`/`download` + `resume_token` + `file.offset` still returned the whole file.
+  Second round **[live]** (`sdrive debug-resume-probe`, hidden): token from `resume_get_token`, a
+  `download` carrying `resume_token` cut after 1 MiB, reconnect, then `resume_download` with the
+  same token at offset 1 MiB. Immediately: `0x8004`. After 15 s: accepted, but **the whole file**
+  came back (8,000,000 of 8,000,000 bytes), also with `file_offset` (a field name found in the
+  daemon) at the top level and in `file`; the token is single-use (`0xb001` afterwards). Still
+  unknown: the field or framing that makes the server skip ahead (the daemon has
+  `SPROTO_ID_FILE_OFFSET`, `ContinueResumeDownload`, `resume_get_status`, `resume_upload`).
   A reused token gave `0xb001 "invalid resume_token"`, and repeating with the local file's
   `file.hash` gave `0x8004 "Repeated download request, are you download hash-mismatch?"`. Byte-level
   resume is therefore **not working yet**; `sdrive` resumes per file (a `.part` file plus the state

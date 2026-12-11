@@ -19,6 +19,9 @@ case "add":
     // "-": read the token from stdin (keeps it out of process listings).
     let token = args[5] == "-" ? (readLine() ?? "") : args[5]
     d.userInfo = ["port": port, "token": token]
+    // Finder's "Move to Trash" moves the item to this Mac's Trash; for us that is a delete,
+    // which puts the NAS copy in the Drive recycle bin. Put Back restores it (a create).
+    d.supportsSyncingTrash = false
     NSFileProviderManager.add(d) { done($0, "add") }
 case "remove":
     guard args.count == 3 else { fail("usage: sdrive-fp-host remove <id>") }

@@ -485,6 +485,89 @@ impl Client {
         })
     }
 
+    /// Experiment (`sdrive debug resume-probe`): a download with a resume token, cut after
+    /// `cut` bytes, then continued with `resume_download` at that offset. Reports what came back.
+    pub fn resume_probe(&mut self, file_id: &str, cut: u64) -> Result<String> {
+        struct Cut {
+            left: u64,
+        }
+        impl Write for Cut {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                if self.left == 0 {
+                    return Err(std::io::Error::other("cut on purpose"));
+                }
+                let n = (b.len() as u64).min(self.left) as usize;
+                self.left -= n as u64;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let path = format!("id:{file_id}");
+        let mut out = String::new();
+        let t = self.call(
+            "resume_get_token",
+            pmap! { "path" => path.clone(), "sync_id" => 0u64, "file" => pmap! { "offset" => 0u64 } },
+        )?;
+        let token = t.str_or("resume_token", "").to_owned();
+        out.push_str(&format!("token: {} chars\n", token.len()));
+        let mut sink = Cut { left: cut };
+        let first = self.call_sink(
+            "download",
+            pmap! { "path" => path.clone(), "sync_id" => 0u64, "resume_token" => token.clone(), "file" => pmap! { "offset" => 0u64 } },
+            &mut sink,
+        );
+        out.push_str(&format!(
+            "first download: {}\n",
+            match &first {
+                Ok(_) => "completed (not cut)".into(),
+                Err(e) => format!("{e:#}"),
+            }
+        ));
+        self.reconnect()?;
+        let node = self.stat(&path)?;
+        let hash = node.str_or("file_hash", node.str_or("hash", "")).to_owned();
+        let wait: u64 = std::env::var("PROBE_WAIT")
+            .ok()
+            .and_then(|x| x.parse().ok())
+            .unwrap_or(0);
+        std::thread::sleep(std::time::Duration::from_secs(wait));
+        let variants: Vec<(&str, PObject)> = vec![
+            (
+                "resume_download+file_offset",
+                pmap! { "path" => path.clone(), "sync_id" => 0u64, "resume_token" => token.clone(), "file_offset" => cut, "file" => pmap! { "offset" => cut, "file_offset" => cut } },
+            ),
+            (
+                "resume_download+hash",
+                pmap! { "path" => path.clone(), "sync_id" => 0u64, "resume_token" => token.clone(), "file" => pmap! { "offset" => cut, "hash" => hash.clone() } },
+            ),
+            (
+                "resume_download+_token",
+                pmap! { "path" => path.clone(), "sync_id" => 0u64, "_resume_token" => token.clone(), "file" => pmap! { "offset" => cut } },
+            ),
+        ];
+        for (label, fields) in variants {
+            let action = label.split('+').next().unwrap();
+            let mut counter = Counter::default();
+            let r = self.call_sink(action, fields, &mut counter);
+            let action = label;
+            match r {
+                Ok(r) => out.push_str(&format!(
+                    "{action} at offset {cut}: received {} bytes (file size {}); reply keys {:?}\n",
+                    counter.0,
+                    r.get("file").map(|f| f.u64_or("size", 0)).unwrap_or(0),
+                    r.as_map()
+                        .map(|m| m.keys().cloned().collect::<Vec<_>>())
+                        .unwrap_or_default()
+                )),
+                Err(e) => out.push_str(&format!("{action} at offset {cut}: {e:#}\n")),
+            }
+            self.reconnect()?;
+        }
+        Ok(out)
+    }
+
     /// The view id behind a Drive path: team folders from `list_team_folder`; My Drive is the
     /// user's home view, id 1 (as stored by the official client in `server_view_table`).
     pub fn view_id_of(&mut self, drive_path: &str) -> Result<u64> {
@@ -632,6 +715,20 @@ pub fn build_envelope(action: &str, agent: PObject, session: &str, fields: PObje
 }
 
 #[derive(Debug, Serialize)]
+/// Counts bytes written (experiments).
+#[derive(Default)]
+pub struct Counter(pub u64);
+
+impl Write for Counter {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0 += b.len() as u64;
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct Downloaded {
     /// Size announced by the server.
     pub size: u64,

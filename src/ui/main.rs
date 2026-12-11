@@ -379,6 +379,25 @@ fn set_dock_icon(on: bool) {
     let _ = on;
 }
 
+/// A local path as people read it: `~/…` under the home folder.
+fn tilde(p: &Path) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let s = p.display().to_string();
+    match s.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() => format!("~{rest}"),
+        _ => s,
+    }
+}
+
+/// An account (`user@host:port`) as shown; `SDRIVE_UI_DEMO=1` swaps in placeholders (screenshots).
+fn shown_account(a: &str) -> String {
+    if std::env::var_os("SDRIVE_UI_DEMO").is_some() {
+        "alice@mynas.local:6690".into()
+    } else {
+        a.to_owned()
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -564,7 +583,7 @@ struct AddForm {
     backup: bool,
     /// An on-demand folder (File Provider) instead of a sync.
     ondemand: bool,
-    /// Its name in Finder (Locations › sdrive-NAME).
+    /// Its name in Finder (Locations › SDrive-NAME).
     od_name: String,
     /// When a backup runs.
     when: When,
@@ -920,9 +939,13 @@ impl App {
             );
             let account = self.snap.lock().unwrap().account.clone();
             ui.label(
-                RichText::new(account.unwrap_or_else(|| "not logged in".into()))
-                    .size(11.5)
-                    .color(p.text2),
+                RichText::new(
+                    account
+                        .map(|a| shown_account(&a))
+                        .unwrap_or_else(|| "not logged in".into()),
+                )
+                .size(11.5)
+                .color(p.text2),
             );
         });
     }
@@ -1011,7 +1034,7 @@ impl App {
                         .show(ui, |ui| {
                             ui.label(RichText::new("This Mac").color(p.text2));
                             ui.horizontal(|ui| {
-                                ui.label(spec.local.display().to_string());
+                                ui.label(tilde(&spec.local));
                                 // The path's own action sits next to it, like a link.
                                 let link = egui::Button::new(
                                     RichText::new(with_icon(ph::ARROW_SQUARE_OUT, "Show in Finder"))
@@ -1153,7 +1176,7 @@ impl App {
             }
             for od in &snap.ondemand {
                 let finder = format!(
-                    "{}/Library/CloudStorage/sdrive-{}",
+                    "{}/Library/CloudStorage/SDrive-{}",
                     std::env::var("HOME").unwrap_or_default(),
                     od.name
                 );
@@ -1196,7 +1219,7 @@ impl App {
                         .show(ui, |ui| {
                             ui.label(RichText::new("In Finder").color(p.text2));
                             ui.horizontal(|ui| {
-                                ui.label(format!("Locations › sdrive-{}", od.name));
+                                ui.label(format!("Locations › SDrive-{}", od.name));
                                 let link = egui::Button::new(
                                     RichText::new(with_icon(ph::ARROW_SQUARE_OUT, "Show in Finder"))
                                         .size(12.5)
@@ -1257,7 +1280,7 @@ impl App {
         let specs: Vec<&ServiceSpec> = snap.tasks.iter().filter_map(|t| t.spec.as_ref()).collect();
         let name_of = |label: &str| -> String {
             if label.is_empty() {
-                return "All sync tasks".into();
+                return "All tasks".into();
             }
             specs
                 .iter()
@@ -1265,7 +1288,7 @@ impl App {
                 .map(|s| {
                     format!(
                         "{}  ↔  {}",
-                        s.local.display(),
+                        tilde(&s.local),
                         synology_drive_rs::paths::display(&s.remote)
                     )
                 })
@@ -1482,7 +1505,7 @@ impl App {
                         ui.label(RichText::new(ph::HARD_DRIVES).size(18.0).color(p.accent));
                         ui.vertical(|ui| {
                             ui.label(RichText::new(name).strong());
-                            ui.label(RichText::new(account).size(12.0).color(p.text2));
+                            ui.label(RichText::new(shown_account(account)).size(12.0).color(p.text2));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.button(with_icon(ph::SIGN_OUT, "Log Out")).clicked() {
@@ -1984,7 +2007,7 @@ impl App {
                         ui.end_row();
                         ui.label("Where");
                         ui.vertical(|ui| {
-                            ui.radio_value(&mut f.elsewhere, false, format!("Back into {}", f.spec.local.display()));
+                            ui.radio_value(&mut f.elsewhere, false, format!("Back into {}", tilde(&f.spec.local)));
                             ui.radio_value(&mut f.elsewhere, true, "Into another folder");
                             if f.elsewhere {
                                 ui.horizontal(|ui| {
