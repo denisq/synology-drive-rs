@@ -22,10 +22,10 @@ const EXIT_AUTH: i32 = 3;
 #[derive(Parser)]
 #[command(
     name = "sdrive",
-    version,
-    about = "Unofficial, read-only Synology Drive command-line client",
-    after_help = "Paths are Drive paths: /mydrive/... (your My Drive) or /team-folders/<name>/...\n\
-                  A path without that prefix is taken as relative to /mydrive."
+    version = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SDRIVE_BUILD"), ")"),
+    about = "Unofficial Synology Drive client: sync, backup, on-demand files",
+    after_help = "NAS paths: home/... (your personal space, \"My Drive\") or <team folder>/...\n\
+                  e.g. home/Documents, photo/2020."
 )]
 struct Cli {
     /// Machine-readable JSON output.

@@ -31,7 +31,6 @@ struct Palette {
     green: Color32,
     orange: Color32,
     red: Color32,
-    gray: Color32,
 }
 
 const LIGHT: Palette = Palette {
@@ -45,7 +44,6 @@ const LIGHT: Palette = Palette {
     green: Color32::from_rgb(46, 160, 67),
     orange: Color32::from_rgb(214, 126, 0),
     red: Color32::from_rgb(207, 48, 42),
-    gray: Color32::from_rgb(140, 146, 155),
 };
 
 const DARK: Palette = Palette {
@@ -59,7 +57,6 @@ const DARK: Palette = Palette {
     green: Color32::from_rgb(70, 200, 100),
     orange: Color32::from_rgb(255, 165, 40),
     red: Color32::from_rgb(255, 90, 80),
-    gray: Color32::from_rgb(140, 146, 155),
 };
 
 /// System UI font per platform (San Francisco on macOS); egui's bundled fonts stay as fallback
@@ -295,6 +292,35 @@ fn task_rules(s: &ServiceSpec) -> String {
         parts.push("local deletes kept on NAS".into());
     }
     parts.join("  ·  ")
+}
+
+/// How a task is doing, for the app's badges and the menu-bar menu (they must agree).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Health {
+    Good,
+    Busy,
+    Paused,
+    Problem,
+}
+
+fn task_state(t: &TaskView) -> (&'static str, Health) {
+    let Some(spec) = &t.spec else {
+        return ("Unknown", Health::Problem);
+    };
+    if spec.paused {
+        ("Paused", Health::Paused)
+    } else if !t.last_error.is_empty() {
+        ("Problem", Health::Problem)
+    } else if !t.running {
+        ("Not running", Health::Problem)
+    } else if !spec.schedule.is_empty() && t.last_check.is_some() {
+        // A scheduled backup sleeps between runs: that is its normal state.
+        ("Scheduled", Health::Good)
+    } else if t.last_check.is_some_and(|c| now().saturating_sub(c) < 180) {
+        ("Up to date", Health::Good)
+    } else {
+        ("Starting…", Health::Busy)
+    }
 }
 
 fn now() -> u64 {
@@ -798,9 +824,13 @@ impl App {
                     .color(p.text2),
             );
             ui.label(
-                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                    .size(10.5)
-                    .color(p.text2),
+                RichText::new(format!(
+                    "v{} · build {}",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("SDRIVE_BUILD")
+                ))
+                .size(10.5)
+                .color(p.text2),
             );
             let account = self.snap.lock().unwrap().account.clone();
             ui.label(
@@ -847,16 +877,11 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for t in &snap.tasks {
                 let Some(spec) = &t.spec else { continue };
-                let (badge, color) = if spec.paused {
-                    ("Paused", p.gray)
-                } else if !t.last_error.is_empty() {
-                    ("Problem", p.red)
-                } else if !t.running {
-                    ("Not running", p.orange)
-                } else if t.last_check.is_some_and(|c| now().saturating_sub(c) < 180) {
-                    ("Up to date", p.green)
-                } else {
-                    ("Starting…", p.orange)
+                let (badge, health) = task_state(t);
+                let color = match health {
+                    Health::Good => p.green,
+                    Health::Paused | Health::Busy => p.orange,
+                    Health::Problem => p.red,
                 };
                 card_frame(ui).show(ui, |ui| {
                     ui.set_width(ui.available_width() - 2.0);
@@ -898,7 +923,19 @@ impl App {
                         .spacing([12.0, 4.0])
                         .show(ui, |ui| {
                             ui.label(RichText::new("This Mac").color(p.text2));
-                            ui.label(spec.local.display().to_string());
+                            ui.horizontal(|ui| {
+                                ui.label(spec.local.display().to_string());
+                                // The path's own action sits next to it, like a link.
+                                let link = egui::Button::new(
+                                    RichText::new(with_icon(ph::ARROW_SQUARE_OUT, "Show in Finder"))
+                                        .size(12.5)
+                                        .color(p.accent),
+                                )
+                                .frame(false);
+                                if ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                    let _ = Command::new("open").arg(&spec.local).spawn();
+                                }
+                            });
                             ui.end_row();
                             ui.label(RichText::new("NAS").color(p.text2));
                             ui.label(if spec.nas.is_empty() {
@@ -928,46 +965,46 @@ impl App {
                                 ui.label(rules);
                                 ui.end_row();
                             }
-                            ui.label(RichText::new("Last sync").color(p.text2));
-                            ui.label(format!("{}  ·  {}", ago(t.last_sync), short_result(&t.last_result)));
-                            ui.end_row();
-                            ui.label(RichText::new("Checked").color(p.text2));
+                            // One status line: what the last change did, and how fresh the check is.
+                            ui.label(RichText::new("Status").color(p.text2));
+                            let result = short_result(&t.last_result);
                             ui.label(format!(
-                                "{}  ·  {} file(s) in sync{}",
-                                ago(t.last_check),
+                                "{} file(s)  ·  last change {}{}  ·  checked {}",
                                 t.files,
-                                t.pid.map(|x| format!("  ·  agent pid {x}")).unwrap_or_default()
-                            ));
+                                ago(t.last_sync),
+                                if result == "no changes" || result == "-" {
+                                    String::new()
+                                } else {
+                                    format!(" ({result})")
+                                },
+                                ago(t.last_check)
+                            ))
+                            .on_hover_text(t.pid.map(|x| format!("background agent: pid {x}")).unwrap_or_default());
                             ui.end_row();
                         });
                     if !t.last_error.is_empty() {
                         ui.label(RichText::new(&t.last_error).color(p.red));
                     }
                     let local = spec.local.display().to_string();
-                    ui.horizontal_wrapped(|ui| {
-                        if !spec.paused
-                            && ui
-                                .button(with_icon(
-                                    ph::ARROWS_CLOCKWISE,
-                                    if spec.kind == "backup" {
-                                        "Back Up Now"
-                                    } else {
-                                        "Sync Now"
-                                    },
-                                ))
-                                .clicked()
-                        {
-                            self.act(&ctx, vec!["service".into(), "sync".into(), local.clone()]);
-                        }
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        // Left: what you do often. Right: a "…" menu for the rest, Remove last.
                         if spec.paused {
                             if ui.button(with_icon(ph::PLAY, "Resume")).clicked() {
                                 self.act(&ctx, vec!["service".into(), "resume".into(), local.clone()]);
                             }
-                        } else if ui.button(with_icon(ph::PAUSE, "Pause")).clicked() {
-                            self.act(&ctx, vec!["service".into(), "pause".into(), local.clone()]);
-                        }
-                        if ui.button(with_icon(ph::FOLDER_OPEN, "Open Folder")).clicked() {
-                            let _ = Command::new("open").arg(&spec.local).spawn();
+                        } else {
+                            let now_label = if spec.kind == "backup" {
+                                "Back Up Now"
+                            } else {
+                                "Sync Now"
+                            };
+                            if ui.button(with_icon(ph::ARROWS_CLOCKWISE, now_label)).clicked() {
+                                self.act(&ctx, vec!["service".into(), "sync".into(), local.clone()]);
+                            }
+                            if ui.button(with_icon(ph::PAUSE, "Pause")).clicked() {
+                                self.act(&ctx, vec!["service".into(), "pause".into(), local.clone()]);
+                            }
                         }
                         if spec.kind == "backup"
                             && ui.button(with_icon(ph::CLOCK_COUNTER_CLOCKWISE, "Restore…")).clicked()
@@ -989,21 +1026,32 @@ impl App {
                                 running: false,
                             });
                         }
-                        if ui.button(with_icon(ph::SLIDERS_HORIZONTAL, "Options…")).clicked() {
-                            self.add = Some(AddForm::new(Some(spec)));
-                        }
-                        if ui.button(with_icon(ph::FILE_TEXT, "Log")).clicked() {
-                            self.activity_label = Some(spec.label.clone());
-                            self.activity_at = None;
-                            self.activity_log = true;
-                            self.page = Page::Activity;
-                        }
-                        if ui
-                            .button(RichText::new(with_icon(ph::TRASH, "Remove")).color(p.red))
-                            .clicked()
-                        {
-                            self.confirm_remove = Some(spec.clone());
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.menu_button(RichText::new(ph::DOTS_THREE).size(15.0), |ui| {
+                                ui.set_min_width(190.0);
+                                if ui.button(with_icon(ph::SLIDERS_HORIZONTAL, "Options…")).clicked() {
+                                    self.add = Some(AddForm::new(Some(spec)));
+                                    ui.close();
+                                }
+                                if ui.button(with_icon(ph::FILE_TEXT, "Show Log")).clicked() {
+                                    self.activity_label = Some(spec.label.clone());
+                                    self.activity_at = None;
+                                    self.activity_log = true;
+                                    self.page = Page::Activity;
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(RichText::new(with_icon(ph::TRASH, "Remove…")).color(p.red))
+                                    .clicked()
+                                {
+                                    self.confirm_remove = Some(spec.clone());
+                                    ui.close();
+                                }
+                            })
+                            .response
+                            .on_hover_text("More");
+                        });
                     });
                     if !t.loaded && !spec.paused {
                         ui.label(

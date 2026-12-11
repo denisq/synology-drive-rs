@@ -200,6 +200,13 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
     std::fs::write(resources.join("AppIcon.icns"), APP_ICON)?;
     let has_fp = write_file_provider(&app)?;
     let version = env!("CARGO_PKG_VERSION");
+    // A new CFBundleVersion on every install: macOS caches app icons (Dock, Settings, Finder)
+    // per bundle version and would otherwise keep showing an old icon.
+    let build = env!("SDRIVE_BUILD");
+    let build_number = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let (main, background_only) = if has_ui {
         ("sdrive-ui", "")
     } else {
@@ -219,7 +226,8 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>
-  <key>CFBundleVersion</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{build_number}</string>
+  <key>SdriveBuild</key><string>{build}</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSUIElement</key><true/>{background_only}

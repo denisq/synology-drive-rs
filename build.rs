@@ -7,6 +7,22 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(fp_built)");
+    // Build id shown by the app and `sdrive --version`: git commit (+ "-dirty").
+    println!("cargo:rerun-if-changed=.git/HEAD");
+    println!("cargo:rerun-if-changed=.git/index");
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+    };
+    let mut build = git(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
+    if git(&["status", "--porcelain", "--untracked-files=no"]).is_some_and(|s| !s.is_empty()) {
+        build.push_str("-dirty");
+    }
+    println!("cargo:rustc-env=SDRIVE_BUILD={build}");
     println!("cargo:rerun-if-changed=macos/fileprovider/Extension.swift");
     println!("cargo:rerun-if-changed=macos/fileprovider/Host.swift");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") || std::env::var_os("SDRIVE_NO_SWIFT").is_some() {

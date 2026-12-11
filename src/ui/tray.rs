@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use eframe::egui;
-use tray_icon::menu::{IconMenuItem, Menu, MenuEvent, MenuId, MenuItem, NativeIcon, PredefinedMenuItem};
+use tray_icon::menu::{IconMenuItem, Menu, MenuEvent, MenuId, NativeIcon, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::{Snapshot, ago};
@@ -84,16 +84,24 @@ enum State {
     Idle,
 }
 
-/// Text lines of the menu, newest change first.
+/// One task in the menu.
+#[derive(Debug, PartialEq)]
+struct TaskSection {
+    title: String,
+    health: crate::Health,
+    folder: PathBuf,
+    /// (text, icon, file or folder to reveal), newest first.
+    recent: Vec<(String, &'static str, Option<PathBuf>)>,
+}
+
+#[derive(Debug, PartialEq)]
 struct Model {
     status: String,
     state: State,
     alert: bool,
-    /// (menu text, icon, file or folder to reveal).
-    recent: Vec<(String, &'static str, Option<PathBuf>)>,
+    tasks: Vec<TaskSection>,
     any_tasks: bool,
     all_paused: bool,
-    folders: Vec<(String, PathBuf)>,
 }
 
 fn model(snap: &Snapshot) -> Model {
@@ -102,48 +110,52 @@ fn model(snap: &Snapshot) -> Model {
         .iter()
         .filter_map(|t| t.spec.as_ref().map(|s| (t, s)))
         .collect();
-    let broken = specs
-        .iter()
-        .filter(|(t, s)| !s.paused && (!t.last_error.is_empty() || !t.running))
-        .count();
+    let states: Vec<_> = specs.iter().map(|(t, _)| crate::task_state(t)).collect();
+    let broken = states.iter().filter(|(_, h)| *h == crate::Health::Problem).count();
     let all_paused = !specs.is_empty() && specs.iter().all(|(_, s)| s.paused);
-    let last_check = specs.iter().filter_map(|(t, _)| t.last_check).max();
     let status = if snap.account.is_none() {
-        "Not signed in".to_owned()
+        "sdrive: not signed in".to_owned()
     } else if specs.is_empty() {
-        "No sync tasks yet".to_owned()
+        "sdrive: no tasks yet".to_owned()
     } else if broken > 0 {
-        format!("{broken} sync task(s) need attention")
+        format!("sdrive: {broken} task(s) need attention")
     } else if all_paused {
-        "Syncing paused".to_owned()
+        "sdrive: paused".to_owned()
     } else {
-        format!("Up to date · checked {}", ago(last_check))
+        "sdrive: everything up to date".to_owned()
     };
-    let mut all: Vec<synology_drive_rs::recent::Change> =
-        specs.iter().flat_map(|(t, _)| t.recent.iter().cloned()).collect();
-    all.sort_by_key(|c| std::cmp::Reverse(c.ts));
-    let recent = (0..all.len().min(10))
-        .map(|i| {
-            let c = &all[i];
-            let task = c
-                .local
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let text = format!("{}    {} · {}", c.name(), task, ago(Some(c.ts)));
-            (text, kind_icon(c.kind), synology_drive_rs::recent::locate(&all, i))
-        })
-        .collect();
-    let folders = specs
+    // With many tasks each gets a submenu, so it can hold more of its history.
+    let per_task = if specs.len() <= 3 { 3 } else { 8 };
+    let tasks = specs
         .iter()
-        .take(6)
-        .map(|(_, s)| {
+        .zip(&states)
+        .map(|((t, s), (label, health))| {
             let name = s
                 .local
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            (format!("Open “{name}”"), s.local.clone())
+            let detail = match (*health, s.kind.as_str()) {
+                (crate::Health::Good, _) if !s.schedule.is_empty() => format!("{label} · {}", ago(t.last_check)),
+                (crate::Health::Good, _) => format!("{label} · checked {}", ago(t.last_check)),
+                _ => label.to_string(),
+            };
+            let recent = (0..t.recent.len().min(per_task))
+                .map(|i| {
+                    let c = &t.recent[i];
+                    (
+                        format!("{}  ·  {}", c.name(), ago(Some(c.ts))),
+                        kind_icon(c.kind),
+                        synology_drive_rs::recent::locate(&t.recent, i),
+                    )
+                })
+                .collect();
+            TaskSection {
+                title: format!("{name}  —  {detail}"),
+                health: *health,
+                folder: s.local.clone(),
+                recent,
+            }
         })
         .collect();
     let state = if snap.account.is_none() || specs.is_empty() {
@@ -159,10 +171,9 @@ fn model(snap: &Snapshot) -> Model {
         status,
         state,
         alert: broken > 0,
-        recent,
+        tasks,
         any_tasks: !specs.is_empty(),
         all_paused,
-        folders,
     }
 }
 
@@ -195,10 +206,7 @@ impl Tray {
     /// Rebuild the menu when what it shows changed.
     pub fn update(&mut self, snap: &Snapshot) {
         let m = model(snap);
-        let signature = format!(
-            "{}|{}|{:?}|{}|{:?}",
-            m.status, m.all_paused, m.recent, m.any_tasks, m.folders
-        );
+        let signature = format!("{m:?}");
         if signature == self.signature {
             return;
         }
@@ -208,70 +216,119 @@ impl Tray {
             let _ = self.icon.set_icon_templated(load_icon(m.alert));
         }
         let menu = Menu::new();
-        let mut actions = HashMap::new();
-        let mut add = |label: &str, icon: Option<&str>, enabled: bool, action: Option<TrayAction>| {
-            let id = match icon.and_then(menu_icon) {
-                Some(img) => {
-                    let item = IconMenuItem::new(label, enabled, Some(img.clone()), None);
-                    let _ = menu.append(&item);
-                    // muda only applies a template icon to items already in a menu: set it after
-                    // appending (set before, it is silently dropped).
-                    item.set_icon_templated(Some(img));
-                    item.id().clone()
-                }
-                None => {
-                    let item = MenuItem::new(label, enabled, None);
-                    let _ = menu.append(&item);
-                    item.id().clone()
-                }
-            };
+        let actions = std::cell::RefCell::new(HashMap::new());
+        let dot = |h: crate::Health| match h {
+            crate::Health::Good => NativeIcon::StatusAvailable,
+            crate::Health::Paused | crate::Health::Busy => NativeIcon::StatusPartiallyAvailable,
+            crate::Health::Problem => NativeIcon::StatusUnavailable,
+        };
+        // Template icon items (they follow light/dark menus); muda only applies a template icon
+        // to an item already in a menu, so it is set after appending.
+        let icon_item = |parent: &dyn Fn(&IconMenuItem),
+                         label: &str,
+                         icon: Option<&str>,
+                         enabled: bool,
+                         action: Option<TrayAction>| {
+            let img = icon.and_then(menu_icon);
+            let item = IconMenuItem::new(label, enabled, img.clone(), None);
+            parent(&item);
+            if let Some(img) = img {
+                item.set_icon_templated(Some(img));
+            }
             if let Some(a) = action {
-                actions.insert(id, a);
+                actions.borrow_mut().insert(item.id().clone(), a);
             }
         };
-        // State line with macOS's own status dot (green / yellow / red / grey).
-        let dot = match m.state {
+        let top = |it: &IconMenuItem| {
+            let _ = menu.append(it);
+        };
+        let overall = match m.state {
             State::Good => NativeIcon::StatusAvailable,
             State::Paused => NativeIcon::StatusPartiallyAvailable,
             State::Attention => NativeIcon::StatusUnavailable,
             State::Idle => NativeIcon::StatusNone,
         };
-        let _ = menu.append(&IconMenuItem::with_native_icon(&m.status, false, Some(dot), None));
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        if m.recent.is_empty() {
-            add("No changes synced yet", None, false, None);
-        } else {
-            add("Recent changes", None, false, None);
-            for (text, icon, path) in &m.recent {
-                add(text, Some(icon), path.is_some(), path.clone().map(TrayAction::Reveal));
+        let _ = menu.append(&IconMenuItem::with_native_icon(&m.status, false, Some(overall), None));
+        let inline = m.tasks.len() <= 3;
+        for t in &m.tasks {
+            let _ = menu.append(&PredefinedMenuItem::separator());
+            if inline {
+                // Section: the task (status dot; click opens its folder), then its latest changes.
+                let head = IconMenuItem::with_native_icon(&t.title, true, Some(dot(t.health)), None);
+                actions
+                    .borrow_mut()
+                    .insert(head.id().clone(), TrayAction::OpenFolder(t.folder.clone()));
+                let _ = menu.append(&head);
+                if t.recent.is_empty() {
+                    icon_item(&top, "    No changes yet", None, false, None);
+                }
+                for (text, icon, path) in &t.recent {
+                    icon_item(
+                        &top,
+                        text,
+                        Some(icon),
+                        path.is_some(),
+                        path.clone().map(TrayAction::Reveal),
+                    );
+                }
+            } else {
+                let sub = Submenu::new(&t.title, true);
+                let _ = menu.append(&sub);
+                let add_sub = |it: &IconMenuItem| {
+                    let _ = sub.append(it);
+                };
+                icon_item(
+                    &add_sub,
+                    "Show in Finder",
+                    Some("folder"),
+                    true,
+                    Some(TrayAction::OpenFolder(t.folder.clone())),
+                );
+                let _ = sub.append(&PredefinedMenuItem::separator());
+                for (text, icon, path) in &t.recent {
+                    icon_item(
+                        &add_sub,
+                        text,
+                        Some(icon),
+                        path.is_some(),
+                        path.clone().map(TrayAction::Reveal),
+                    );
+                }
             }
-            add("All Recent Changes…", Some("history"), true, Some(TrayAction::Activity));
         }
         let _ = menu.append(&PredefinedMenuItem::separator());
-        add(
+        icon_item(
+            &top,
+            "All Recent Changes…",
+            Some("history"),
+            m.any_tasks,
+            Some(TrayAction::Activity),
+        );
+        icon_item(
+            &top,
             "Sync Now",
             Some("sync"),
             m.any_tasks && !m.all_paused,
             Some(TrayAction::SyncAll),
         );
         if m.all_paused {
-            add("Resume Syncing", Some("play"), true, Some(TrayAction::ResumeAll));
+            icon_item(&top, "Resume Syncing", Some("play"), true, Some(TrayAction::ResumeAll));
         } else {
-            add("Pause Syncing", Some("pause"), m.any_tasks, Some(TrayAction::PauseAll));
+            icon_item(
+                &top,
+                "Pause Syncing",
+                Some("pause"),
+                m.any_tasks,
+                Some(TrayAction::PauseAll),
+            );
         }
+        icon_item(&top, "Open sdrive…", Some("app"), true, Some(TrayAction::Open));
         let _ = menu.append(&PredefinedMenuItem::separator());
-        for (label, path) in &m.folders {
-            add(label, Some("folder"), true, Some(TrayAction::OpenFolder(path.clone())));
+        icon_item(&top, "Quit sdrive", Some("quit"), true, Some(TrayAction::Quit));
+        self.actions = actions.into_inner();
+        if std::env::var_os("SDRIVE_DEBUG_MENU").is_some() {
+            debug_menu(&menu);
         }
-        add("Open sdrive…", Some("app"), true, Some(TrayAction::Open));
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        add(
-            "Quit sdrive (background syncs keep running)",
-            Some("quit"),
-            true,
-            Some(TrayAction::Quit),
-        );
-        self.actions = actions;
         self.icon.set_menu(Some(Box::new(menu)));
     }
 
@@ -284,5 +341,55 @@ impl Tray {
             }
         }
         out
+    }
+}
+
+/// SDRIVE_DEBUG_MENU=1: print each native menu item and its image (macOS).
+fn debug_menu(menu: &Menu) {
+    #[cfg(target_os = "macos")]
+    {
+        use tray_icon::menu::ContextMenu;
+        let ptr = menu.ns_menu() as *const objc2_app_kit::NSMenu;
+        let Some(ns) = (unsafe { ptr.as_ref() }) else { return };
+        for i in 0..ns.numberOfItems() {
+            if let Some(it) = ns.itemAtIndex(i) {
+                let img = it.image();
+                eprintln!(
+                    "menu[{i}] {:?} image={} template={}",
+                    it.title().to_string(),
+                    img.as_ref()
+                        .map(|m| format!("{:?}", m.size()))
+                        .unwrap_or_else(|| "none".into()),
+                    img.as_ref().map(|m| m.isTemplate()).unwrap_or(false)
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn menu_icons_decode() {
+        for n in [
+            "down",
+            "up",
+            "move",
+            "trash",
+            "conflict",
+            "folder-new",
+            "history",
+            "sync",
+            "pause",
+            "play",
+            "folder",
+            "app",
+            "quit",
+        ] {
+            let bytes = std::fs::read(format!("assets/menu/{n}.png")).unwrap();
+            let d = eframe::icon_data::from_png_bytes(&bytes);
+            assert!(d.is_ok(), "{n}: {:?}", d.err());
+            assert!(super::menu_icon(n).is_some(), "{n}: Icon::from_rgba failed");
+        }
     }
 }
