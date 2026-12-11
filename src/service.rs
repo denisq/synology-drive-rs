@@ -198,6 +198,7 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
         ui.exists()
     };
     std::fs::write(resources.join("AppIcon.icns"), APP_ICON)?;
+    let has_fp = write_file_provider(&app)?;
     let version = env!("CARGO_PKG_VERSION");
     let (main, background_only) = if has_ui {
         ("sdrive-ui", "")
@@ -229,19 +230,147 @@ pub fn make_app_bundle(binary: &Path) -> Result<PathBuf> {
 "#
         ),
     )?;
-    run(
-        "codesign",
-        &[
-            "--force",
-            "--deep",
-            "--sign",
-            "-",
-            "--identifier",
-            BUNDLE_ID,
-            &app.to_string_lossy(),
-        ],
-    )?;
+    sign_bundle(&app, has_fp)?;
     Ok(exe)
+}
+
+/// App group shared by the app and its File Provider extension (the extension's documents group).
+pub const APP_GROUP: &str = "group.io.github.denisq.sdrive";
+/// Bundle id of the File Provider extension.
+pub const FP_BUNDLE_ID: &str = "io.github.denisq.sdrive.fp";
+
+#[cfg(fp_built)]
+const FP_EXTENSION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sdrive-fp"));
+#[cfg(fp_built)]
+const FP_HOST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sdrive-fp-host"));
+
+/// Whether this build carries the File Provider extension (on-demand files).
+pub fn has_file_provider() -> bool {
+    cfg!(fp_built)
+}
+
+/// The helper that registers on-demand folders with macOS.
+pub fn fp_host_path() -> PathBuf {
+    app_path().join("Contents/MacOS/sdrive-fp-host")
+}
+
+/// Write the extension (`Contents/PlugIns/sdrive-fp.appex`) and its host helper, if built.
+#[allow(unused_variables)]
+fn write_file_provider(app: &Path) -> Result<bool> {
+    #[cfg(fp_built)]
+    {
+        let appex = app.join("Contents/PlugIns/sdrive-fp.appex/Contents");
+        std::fs::create_dir_all(appex.join("MacOS"))?;
+        let write_exe = |path: PathBuf, bytes: &[u8]| -> Result<()> {
+            let tmp = path.with_extension("new");
+            std::fs::write(&tmp, bytes)?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        };
+        write_exe(appex.join("MacOS/sdrive-fp"), FP_EXTENSION)?;
+        write_exe(app.join("Contents/MacOS/sdrive-fp-host"), FP_HOST)?;
+        let version = env!("CARGO_PKG_VERSION");
+        std::fs::write(
+            appex.join("Info.plist"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>{FP_BUNDLE_ID}</string>
+  <key>CFBundleName</key><string>sdrive</string>
+  <key>CFBundleDisplayName</key><string>sdrive</string>
+  <key>CFBundleExecutable</key><string>sdrive-fp</string>
+  <key>CFBundlePackageType</key><string>XPC!</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+  <key>CFBundleVersion</key><string>{version}</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionPointIdentifier</key><string>com.apple.fileprovider-nonui</string>
+    <key>NSExtensionPrincipalClass</key><string>SdriveFileProvider</string>
+    <key>NSExtensionFileProviderSupportsEnumeration</key><true/>
+    <key>NSExtensionFileProviderDocumentGroup</key><string>{APP_GROUP}</string>
+  </dict>
+</dict>
+</plist>
+"#
+            ),
+        )?;
+        Ok(true)
+    }
+    #[cfg(not(fp_built))]
+    Ok(false)
+}
+
+fn entitlements(dir: &Path, name: &str, body: &str) -> Result<PathBuf> {
+    let p = dir.join(name);
+    std::fs::write(
+        &p,
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>{body}</dict></plist>
+"#
+        ),
+    )?;
+    Ok(p)
+}
+
+/// Ad-hoc sign the bundle inside out: each helper, the extension (sandboxed, may only reach the
+/// sdrive agent on loopback), then the app. The agent binary keeps the app's identifier, which
+/// its Local Network permission is attached to.
+fn sign_bundle(app: &Path, has_fp: bool) -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("sdrive-sign-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let group = format!("<key>com.apple.security.application-groups</key><array><string>{APP_GROUP}</string></array>");
+    let sign = |path: &Path, id: &str, ent: Option<&Path>| -> Result<()> {
+        let path = path.to_string_lossy().into_owned();
+        let mut a = vec!["--force", "--sign", "-", "--identifier", id];
+        let ent_s;
+        if let Some(e) = ent {
+            ent_s = e.to_string_lossy().into_owned();
+            a.extend(["--entitlements", &ent_s]);
+        }
+        a.push(&path);
+        run("codesign", &a).map(|_| ())
+    };
+    let macos = app.join("Contents/MacOS");
+    sign(&macos.join("sdrive"), BUNDLE_ID, None)?;
+    if has_fp {
+        let host_ent = entitlements(&tmp, "host.entitlements", &group)?;
+        let ext_ent = entitlements(
+            &tmp,
+            "ext.entitlements",
+            &format!(
+                "<key>com.apple.security.app-sandbox</key><true/>\
+                 <key>com.apple.security.network.client</key><true/>{group}"
+            ),
+        )?;
+        sign(
+            &macos.join("sdrive-fp-host"),
+            &format!("{BUNDLE_ID}.fphost"),
+            Some(&host_ent),
+        )?;
+        sign(
+            &app.join("Contents/PlugIns/sdrive-fp.appex"),
+            FP_BUNDLE_ID,
+            Some(&ext_ent),
+        )?;
+        if macos.join("sdrive-ui").exists() {
+            sign(&macos.join("sdrive-ui"), BUNDLE_ID, Some(&host_ent))?;
+        }
+        sign(app, BUNDLE_ID, Some(&host_ent))?;
+    } else {
+        if macos.join("sdrive-ui").exists() {
+            sign(&macos.join("sdrive-ui"), BUNDLE_ID, None)?;
+        }
+        sign(app, BUNDLE_ID, None)?;
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
 }
 
 /// The app icon, built by `assets/icon/make_icon.swift`.
@@ -291,15 +420,25 @@ pub fn set_open_at_login(on: bool) -> Result<()> {
 }
 
 pub fn plist(spec: &ServiceSpec) -> String {
-    let mut prog = format!("    <string>{}</string>\n", xml(&spec.binary.to_string_lossy()));
-    for a in args(spec) {
-        prog.push_str(&format!("    <string>{}</string>\n", xml(&a)));
+    plist_for(
+        &spec.label,
+        &spec.binary,
+        &args(spec),
+        &format!("sdrive service uninstall {}", spec.local.to_string_lossy()),
+    )
+}
+
+/// A KeepAlive launch agent running `binary args…`, logging to `log_path(label)`.
+fn plist_for(label: &str, binary: &Path, args: &[String], remove_with: &str) -> String {
+    let mut prog = format!("    <string>{}</string>\n", xml(&binary.to_string_lossy()));
+    for a in args {
+        prog.push_str(&format!("    <string>{}</string>\n", xml(a)));
     }
-    let log = xml(&log_path(&spec.label).to_string_lossy());
+    let log = xml(&log_path(label).to_string_lossy());
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Generated by sdrive (synology-drive-rs). Remove with: sdrive service uninstall {local} -->
+<!-- Generated by sdrive (synology-drive-rs). Remove with: {remove_with} -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
@@ -326,10 +465,36 @@ pub fn plist(spec: &ServiceSpec) -> String {
 </dict>
 </plist>
 "#,
-        label = xml(&spec.label),
+        label = xml(label),
         bundle = BUNDLE_ID,
-        local = xml(&spec.local.to_string_lossy()),
+        remove_with = xml(remove_with),
     )
+}
+
+/// Install and start a launch agent that is not a sync task (no registry entry): used by
+/// `sdrive ondemand`. macOS only.
+pub fn install_agent(label: &str, binary: &Path, args: &[String], remove_with: &str) -> Result<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        bail!("macOS only");
+    }
+    let p = plist_path(label);
+    std::fs::create_dir_all(p.parent().context("no parent")?)?;
+    std::fs::create_dir_all(log_path(label).parent().context("no parent")?)?;
+    let domain = format!("gui/{}", uid()?);
+    let _ = run("launchctl", &["bootout", &format!("{domain}/{label}")]);
+    std::fs::write(&p, plist_for(label, binary, args, remove_with))?;
+    run("launchctl", &["bootstrap", &domain, &p.to_string_lossy()])?;
+    Ok(p)
+}
+
+/// Stop and remove an agent installed with `install_agent`.
+pub fn remove_agent(label: &str) -> Result<()> {
+    let _ = run("launchctl", &["bootout", &format!("gui/{}/{label}", uid()?)]);
+    let p = plist_path(label);
+    if p.exists() {
+        std::fs::remove_file(p)?;
+    }
+    Ok(())
 }
 
 pub fn unit(spec: &ServiceSpec) -> String {

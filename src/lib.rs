@@ -7,6 +7,7 @@
 pub mod channel;
 pub mod client;
 pub mod errors;
+pub mod fileprovider;
 pub mod fmt;
 pub mod mirror;
 pub mod official;

@@ -198,6 +198,11 @@ enum Cmd {
         #[arg(long)]
         overwrite: bool,
     },
+    /// On-demand files (macOS): a NAS folder in Finder whose files download when opened.
+    Ondemand {
+        #[command(subcommand)]
+        cmd: OndemandCmd,
+    },
     /// Saved NAS connections (one login each; tasks pick one with --nas).
     Nas {
         #[command(subcommand)]
@@ -313,6 +318,19 @@ impl FilterArgs {
             keep_remote: self.keep_on_nas || self.backup,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum OndemandCmd {
+    /// Show NAS folder REMOTE in Finder (~/Library/CloudStorage/sdrive-NAME), files on demand.
+    Enable { name: String, remote: String },
+    /// Remove it from Finder (files stay on the NAS).
+    Disable { name: String },
+    /// List the on-demand folders.
+    List,
+    /// (Internal) the server the File Provider extension talks to; run by the background agent.
+    #[command(hide = true)]
+    Serve { name: String },
 }
 
 #[derive(Subcommand)]
@@ -704,6 +722,7 @@ fn run(cli: &Cli) -> Result<i32> {
         ),
         Cmd::Service { cmd } => service_cmd(cli, cmd),
         Cmd::App { cmd } => app_cmd(cmd),
+        Cmd::Ondemand { cmd } => ondemand_cmd(cli, cmd),
         Cmd::Nas { cmd: NasCmd::List } => {
             let mut rows = Vec::new();
             for name in profile::list_names() {
@@ -1667,6 +1686,196 @@ struct PassResult {
     noop: bool,
     deferred: bool,
     failed: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OndemandConfig {
+    name: String,
+    remote: String,
+    nas: String,
+    port: u16,
+    token: String,
+}
+
+fn ondemand_dir() -> std::path::PathBuf {
+    profile::config_dir().join("ondemand")
+}
+
+fn ondemand_label(name: &str) -> String {
+    format!("{}.ondemand.{name}", synology_drive_rs::service::BUNDLE_ID)
+}
+
+fn ondemand_cmd(cli: &Cli, cmd: &OndemandCmd) -> Result<i32> {
+    use synology_drive_rs::{fileprovider, service};
+    let load = |name: &str| -> Result<OndemandConfig> {
+        let p = ondemand_dir().join(format!("{name}.json"));
+        serde_json::from_str(&std::fs::read_to_string(&p).with_context(|| format!("no on-demand folder {name:?}"))?)
+            .with_context(|| format!("bad {}", p.display()))
+    };
+    let host = |args: &[&str], stdin: Option<&str>| -> Result<String> {
+        let mut c = std::process::Command::new(service::fp_host_path());
+        c.args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if stdin.is_some() {
+            c.stdin(std::process::Stdio::piped());
+        }
+        let mut child = c
+            .spawn()
+            .context("sdrive.app has no File Provider helper: run `sdrive app install`")?;
+        if let (Some(input), Some(mut si)) = (stdin, child.stdin.take()) {
+            writeln!(si, "{input}")?;
+        }
+        let o = child.wait_with_output()?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        if !o.status.success() {
+            bail!("{}", text.trim());
+        }
+        Ok(text)
+    };
+    match cmd {
+        OndemandCmd::Enable { name, remote } => {
+            if !cfg!(target_os = "macos") || !service::has_file_provider() {
+                bail!("on-demand files need macOS 15+ and an sdrive built with swiftc (Xcode or Command Line Tools)");
+            }
+            profile::check_name(name)?;
+            let remote = drive_path(remote);
+            let mut s = connect_as(cli, AuthSource::Own)?;
+            if s.client.stat(&remote)?.str_or("file_type", "") != "dir" {
+                bail!("{} is not a folder on the NAS", shown(&remote));
+            }
+            drop(s);
+            // Fresh token and a free loopback port.
+            let port = std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
+            let mut raw = [0u8; 24];
+            getrandom::fill(&mut raw).map_err(|e| anyhow::anyhow!("no randomness: {e}"))?;
+            let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+            let cfg = OndemandConfig {
+                name: name.clone(),
+                remote: remote.clone(),
+                nas: if cli.nas == profile::DEFAULT {
+                    String::new()
+                } else {
+                    cli.nas.clone()
+                },
+                port,
+                token: token.clone(),
+            };
+            std::fs::create_dir_all(ondemand_dir())?;
+            let path = ondemand_dir().join(format!("{name}.json"));
+            std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            let exe = service::make_app_bundle(&std::env::current_exe()?.canonicalize()?)?;
+            let mut args = Vec::new();
+            if !cfg.nas.is_empty() {
+                args.extend(["--nas".to_owned(), cfg.nas.clone()]);
+            }
+            args.extend(["ondemand".to_owned(), "serve".to_owned(), name.clone()]);
+            service::install_agent(
+                &ondemand_label(name),
+                &exe,
+                &args,
+                &format!("sdrive ondemand disable {name}"),
+            )?;
+            // Wait for the server before telling macOS about the folder.
+            for _ in 0..50 {
+                if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            host(&["add", name, name, &port.to_string(), "-"], Some(&token))?;
+            let home = std::env::var("HOME").unwrap_or_default();
+            eprintln!(
+                "{} is now in Finder: {home}/Library/CloudStorage/sdrive-{name} (Locations in the sidebar).\n\
+Files download when opened; right-click > Remove Download frees the space. Read-only for now.\n\
+If Finder says sync is not enabled: System Settings > General > Login Items & Extensions >\n\
+File Providers (the (i) button), switch on \"sdrive\".",
+                shown(&remote)
+            );
+            Ok(EXIT_OK)
+        }
+        OndemandCmd::Disable { name } => {
+            let _ = host(&["remove", name], None);
+            service::remove_agent(&ondemand_label(name))?;
+            let p = ondemand_dir().join(format!("{name}.json"));
+            if p.exists() {
+                std::fs::remove_file(p)?;
+            }
+            eprintln!("removed the on-demand folder {name} from Finder (nothing changed on the NAS)");
+            Ok(EXIT_OK)
+        }
+        OndemandCmd::List => {
+            let mut names: Vec<String> = std::fs::read_dir(ondemand_dir())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_owned))
+                .collect();
+            names.sort();
+            for n in names {
+                if let Ok(c) = load(&n) {
+                    let st = service::state(&ondemand_label(&n));
+                    println!(
+                        "{n:<14} {}{}  [{}]",
+                        shown(&c.remote),
+                        if c.nas.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  (NAS {})", c.nas)
+                        },
+                        if st.running { "serving" } else { "not running" }
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        OndemandCmd::Serve { name } => {
+            let cfg = load(name)?;
+            let client = connect_nas(cli, AuthSource::Own, &cfg.nas)?.client;
+            let share = fileprovider::Share::new(client, &cfg.remote, name);
+            // NAS changes -> ask macOS to re-read the changes (signal the working set).
+            let notify = (|| -> Result<()> {
+                let mut c = connect_nas(cli, AuthSource::Own, &cfg.nas)?.client;
+                c.own_session = true;
+                let view = c.view_id_of(&cfg.remote)?;
+                let (tx, rx) = std::sync::mpsc::channel();
+                let _poll = synology_drive_rs::watch::spawn_remote(c, cfg.remote.clone(), view, tx);
+                let id = name.clone();
+                std::thread::spawn(move || {
+                    let _keep = _poll;
+                    loop {
+                        // Also every 10 minutes, in case a notification was missed.
+                        let _ = rx.recv_timeout(Duration::from_secs(600));
+                        while rx.try_recv().is_ok() {}
+                        let _ = std::process::Command::new(service::fp_host_path())
+                            .args(["signal", &id])
+                            .output();
+                    }
+                });
+                Ok(())
+            })();
+            if let Err(e) = notify {
+                eprintln!(
+                    "[{}] no change notifications ({e:#}); Finder refreshes when it asks",
+                    ts()
+                );
+            }
+            eprintln!(
+                "[{}] serving {} for Finder on 127.0.0.1:{}",
+                ts(),
+                shown(&cfg.remote),
+                cfg.port
+            );
+            fileprovider::serve(share, cfg.port, cfg.token)?;
+            Ok(EXIT_OK)
+        }
+    }
 }
 
 fn restore_cmd(
