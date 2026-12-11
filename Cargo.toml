@@ -13,6 +13,7 @@ categories = ["command-line-utilities", "network-programming"]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 eframe = { version = "0.37", optional = true }
+egui-pop-phosphor = { version = "0.15", optional = true }
 getrandom = "0.4.3"
 md4 = "0.10"
 notify = "9.0.0"
@@ -41,4 +42,4 @@ strip = true
 
 [features]
 # The desktop app (sdrive-ui): cargo install --path . --features ui
-ui = ["dep:eframe", "dep:rfd", "dep:tray-icon"]
+ui = ["dep:eframe", "dep:rfd", "dep:tray-icon", "dep:egui-pop-phosphor"]

@@ -88,6 +88,35 @@ impl Change {
     }
 }
 
+/// Where to show `changes[i]` in Finder now: its path after the later moves recorded in
+/// `changes` (newest first), else the nearest folder of it that still exists (inside the pair).
+pub fn locate(changes: &[Change], i: usize) -> Option<PathBuf> {
+    let c = changes.get(i)?;
+    let mut rel = c.path.clone();
+    // Newer changes come first in the list: replay them oldest to newest.
+    for later in changes[..i].iter().rev() {
+        if later.local != c.local {
+            continue;
+        }
+        if let Some(from) = &later.from {
+            if rel == *from {
+                rel = later.path.clone();
+            } else if let Some(rest) = rel.strip_prefix(&format!("{from}/")) {
+                rel = format!("{}/{rest}", later.path);
+            }
+        }
+    }
+    let mut p = c.local.join(&rel);
+    loop {
+        if p.exists() {
+            return Some(p);
+        }
+        if !p.pop() || !p.starts_with(&c.local) {
+            return None;
+        }
+    }
+}
+
 /// One stored line -> a change (None for lines that are not changes).
 pub fn parse(ts: u64, line: &str, local: &Path) -> Option<Change> {
     let (verb, rest) = line.split_once(char::is_whitespace)?;
@@ -235,6 +264,25 @@ mod tests {
 
     fn p(line: &str) -> Change {
         parse(1, line, Path::new("/L")).unwrap()
+    }
+
+    #[test]
+    fn follows_later_moves_then_falls_back_to_a_folder() {
+        let dir = std::env::temp_dir().join(format!("sdrive-recent-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        std::fs::write(dir.join("b/new.txt"), "x").unwrap();
+        let ch = |ts, line: &str| parse(ts, line, &dir).unwrap();
+        // newest first
+        let list = vec![
+            ch(3, "server  rm gone.txt  (deleted locally; in the Drive recycle bin)"),
+            ch(2, "move    a/old.txt -> b/new.txt"),
+            ch(1, "get     a/old.txt  (1B, new on server)"),
+            ch(0, "put     b/missing.txt  (new locally)"),
+        ];
+        assert_eq!(locate(&list, 2), Some(dir.join("b/new.txt")), "follows the rename");
+        assert_eq!(locate(&list, 3), Some(dir.join("b")), "nearest existing folder");
+        assert_eq!(locate(&list, 0), Some(dir.clone()), "a deleted file shows its folder");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

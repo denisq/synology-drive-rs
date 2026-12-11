@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Theme, Visuals};
+use egui_phosphor::regular as ph;
 use synology_drive_rs::service::{self, AgentState, ServiceSpec};
 use synology_drive_rs::{fmt, profile};
 
@@ -93,9 +94,15 @@ fn setup_fonts(ctx: &egui::Context) {
             .entry(egui::FontFamily::Proportional)
             .or_default()
             .insert(0, "system".into());
+        // One icon set everywhere (Phosphor, MIT), as a fallback font after the system font.
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+        ctx.set_fonts(fonts);
+    } else {
+        let mut fonts = egui::FontDefinitions::default();
+        egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
         ctx.set_fonts(fonts);
     }
-    ctx.global_style_mut(|style| {
+    ctx.all_styles_mut(|style| {
         use egui::{FontFamily::Monospace, FontFamily::Proportional, FontId, TextStyle};
         style
             .text_styles
@@ -168,6 +175,11 @@ fn card_frame(ui: &egui::Ui) -> egui::Frame {
 
 fn primary(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_owned()).color(Color32::WHITE)).fill(LIGHT.accent)
+}
+
+/// Button text with a leading icon, spaced the same way everywhere.
+fn with_icon(icon: &str, label: &str) -> String {
+    format!("{icon}  {label}")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -539,10 +551,13 @@ impl App {
         setup_fonts(ctx);
         ctx.set_visuals_of(Theme::Light, visuals(&LIGHT, false));
         ctx.set_visuals_of(Theme::Dark, visuals(&DARK, true));
-        ctx.global_style_mut(|s| {
-            s.spacing.button_padding = egui::vec2(10.0, 5.0);
-            s.spacing.item_spacing = egui::vec2(8.0, 7.0);
-            s.spacing.interact_size.y = 26.0;
+        ctx.all_styles_mut(|s| {
+            // macOS-sized controls: ~30 pt tall push buttons with comfortable padding.
+            s.spacing.button_padding = egui::vec2(14.0, 7.0);
+            s.spacing.item_spacing = egui::vec2(10.0, 8.0);
+            s.spacing.interact_size.y = 30.0;
+            s.spacing.icon_width = 16.0;
+            s.spacing.icon_spacing = 8.0;
         });
         let snap: Shared<Snapshot> = Arc::new(Mutex::new(load_snapshot()));
         // Refresh every 2 s in the background (launchctl and SQLite reads stay off the UI thread).
@@ -628,24 +643,46 @@ impl App {
         ui.label(RichText::new("sdrive").size(22.0).strong().color(p.text));
         ui.label(RichText::new("Synology Drive sync").size(12.0).color(p.text2));
         ui.add_space(18.0);
+        // Fixed-geometry rows (icon column, label column) painted by hand, like a macOS source
+        // list: selection and hover change only the background, never the layout.
         for (page, icon, name) in [
-            (Page::Tasks, "⟳", "Sync tasks"),
-            (Page::Activity, "☰", "Activity"),
-            (Page::Official, "🩺", "Official client"),
-            (Page::Account, "👤", "Account"),
+            (Page::Tasks, ph::ARROWS_CLOCKWISE, "Sync tasks"),
+            (Page::Activity, ph::CLOCK_COUNTER_CLOCKWISE, "Activity"),
+            (Page::Official, ph::FIRST_AID_KIT, "Official client"),
+            (Page::Account, ph::USER_CIRCLE, "Account"),
         ] {
             let sel = self.page == page;
-            let text =
-                RichText::new(format!("{icon}  {name}"))
-                    .size(14.0)
-                    .color(if sel { Color32::WHITE } else { p.text });
-            let b = egui::Button::new(text)
-                .fill(if sel { p.accent } else { Color32::TRANSPARENT })
-                .stroke(Stroke::NONE)
-                .min_size(egui::vec2(170.0, 32.0));
-            if ui.add(b).clicked() {
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let bg = if sel {
+                p.accent
+            } else if resp.hovered() {
+                p.separator.gamma_multiply(0.6)
+            } else {
+                Color32::TRANSPARENT
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+            let fg = if sel { Color32::WHITE } else { p.text };
+            let icon_fg = if sel { Color32::WHITE } else { p.accent };
+            let mid = rect.center().y;
+            ui.painter().text(
+                egui::pos2(rect.left() + 20.0, mid),
+                egui::Align2::CENTER_CENTER,
+                icon,
+                egui::FontId::proportional(17.0),
+                icon_fg,
+            );
+            ui.painter().text(
+                egui::pos2(rect.left() + 40.0, mid),
+                egui::Align2::LEFT_CENTER,
+                name,
+                egui::FontId::proportional(14.0),
+                fg,
+            );
+            if resp.clicked() {
                 self.page = page;
             }
+            ui.add_space(2.0);
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.add_space(10.0);
@@ -674,7 +711,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.heading(RichText::new("Sync tasks").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(primary("+ New sync task")).clicked() {
+                if ui.add(primary(&with_icon(ph::PLUS, "New Sync Task"))).clicked() {
                     self.add = Some(AddForm::new(None));
                 }
             });
@@ -728,13 +765,15 @@ impl App {
                             egui::Frame::new()
                                 .fill(color)
                                 .corner_radius(10)
-                                .inner_margin(egui::Margin::symmetric(9, 2))
+                                .inner_margin(egui::Margin::symmetric(10, 3))
                                 .show(ui, |ui| {
+                                    ui.spacing_mut().interact_size.y = 0.0;
                                     ui.label(RichText::new(badge).color(Color32::WHITE).size(12.0).strong());
                                 });
                         });
                     });
                     egui::Grid::new(("grid", &spec.label))
+                        .min_row_height(22.0)
                         .num_columns(2)
                         .spacing([12.0, 4.0])
                         .show(ui, |ui| {
@@ -767,30 +806,33 @@ impl App {
                     }
                     let local = spec.local.display().to_string();
                     ui.horizontal(|ui| {
-                        if !spec.paused && ui.button("⟳ Sync now").clicked() {
+                        if !spec.paused && ui.button(with_icon(ph::ARROWS_CLOCKWISE, "Sync Now")).clicked() {
                             self.act(&ctx, vec!["service".into(), "sync".into(), local.clone()]);
                         }
                         if spec.paused {
-                            if ui.button("▶ Resume").clicked() {
+                            if ui.button(with_icon(ph::PLAY, "Resume")).clicked() {
                                 self.act(&ctx, vec!["service".into(), "resume".into(), local.clone()]);
                             }
-                        } else if ui.button("⏸ Pause").clicked() {
+                        } else if ui.button(with_icon(ph::PAUSE, "Pause")).clicked() {
                             self.act(&ctx, vec!["service".into(), "pause".into(), local.clone()]);
                         }
-                        if ui.button("📂 Open folder").clicked() {
+                        if ui.button(with_icon(ph::FOLDER_OPEN, "Open Folder")).clicked() {
                             let _ = Command::new("open").arg(&spec.local).spawn();
                         }
-                        if ui.button("⚙ Options…").clicked() {
+                        if ui.button(with_icon(ph::SLIDERS_HORIZONTAL, "Options…")).clicked() {
                             self.add = Some(AddForm::new(Some(spec)));
                         }
-                        if ui.button("☰ Log").clicked() {
+                        if ui.button(with_icon(ph::FILE_TEXT, "Log")).clicked() {
                             self.activity_label = Some(spec.label.clone());
                             self.activity_at = None;
                             self.activity_log = true;
                             self.page = Page::Activity;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button(RichText::new("Remove").color(p.red)).clicked() {
+                            if ui
+                                .button(RichText::new(with_icon(ph::TRASH, "Remove")).color(p.red))
+                                .clicked()
+                            {
                                 self.confirm_remove = Some(spec.clone());
                             }
                         });
@@ -875,14 +917,19 @@ impl App {
             return;
         }
         // Recent changes, newest first, across the selected task(s).
-        let mut changes: Vec<(&ServiceSpec, &synology_drive_rs::recent::Change)> = snap
+        // (task, change, where to show it now: after later renames, else its nearest folder)
+        let mut changes: Vec<(&ServiceSpec, &synology_drive_rs::recent::Change, Option<PathBuf>)> = snap
             .tasks
             .iter()
             .filter_map(|t| t.spec.as_ref().map(|s| (s, &t.recent)))
             .filter(|(s, _)| current.is_empty() || s.label == current)
-            .flat_map(|(s, r)| r.iter().map(move |c| (s, c)))
+            .flat_map(|(s, r)| {
+                r.iter()
+                    .enumerate()
+                    .map(move |(i, c)| (s, c, synology_drive_rs::recent::locate(r, i)))
+            })
             .collect();
-        changes.sort_by_key(|(_, c)| std::cmp::Reverse(c.ts));
+        changes.sort_by_key(|(_, c, _)| std::cmp::Reverse(c.ts));
         card_frame(ui).show(ui, |ui| {
             ui.set_width(ui.available_width() - 2.0);
             if changes.is_empty() {
@@ -890,7 +937,7 @@ impl App {
                 return;
             }
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                for (i, (spec, c)) in changes.iter().enumerate() {
+                for (i, (spec, c, found)) in changes.iter().enumerate() {
                     use synology_drive_rs::recent::Kind;
                     if i > 0 {
                         ui.separator();
@@ -927,10 +974,10 @@ impl App {
                             ui.label(RichText::new(where_).size(12.0).color(p.text2));
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(path) = c.local_path().filter(|p| p.exists())
-                                && ui.small_button("Show in Finder").clicked()
+                            if let Some(path) = found
+                                && ui.button(with_icon(ph::ARROW_SQUARE_OUT, "Show in Finder")).clicked()
                             {
-                                let _ = Command::new("open").arg("-R").arg(&path).spawn();
+                                let _ = Command::new("open").arg("-R").arg(path).spawn();
                             }
                             ui.label(RichText::new(ago(Some(c.ts))).size(12.0).color(p.text2));
                         });
@@ -1031,7 +1078,7 @@ impl App {
             }
             ui.add_space(8.0);
             let f = &mut self.login;
-            egui::Grid::new("login").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            egui::Grid::new("login").min_row_height(22.0).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 ui.label("NAS address");
                 ui.add(egui::TextEdit::singleline(&mut f.host).desired_width(280.0));
                 ui.end_row();
@@ -1099,7 +1146,7 @@ impl App {
                 ui.label(RichText::new("Keeps a folder on this Mac and a folder on your NAS identical, in the background.").color(p.text2));
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 220.0).show(ui, |ui| {
-                egui::Grid::new("add_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                egui::Grid::new("add_grid").min_row_height(22.0).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                     ui.label("Folder on this Mac");
                     ui.add_enabled_ui(!f.editing, |ui| {
                         ui.horizontal(|ui| {
@@ -1169,7 +1216,7 @@ impl App {
                                 ui.set_width(ui.available_width());
                                 for n in names {
                                     let mut on = !f.unchecked.contains(n);
-                                    if ui.checkbox(&mut on, format!("📁 {n}")).changed() {
+                                    if ui.checkbox(&mut on, with_icon(ph::FOLDER, n)).changed() {
                                         if on {
                                             f.unchecked.remove(n);
                                         } else {

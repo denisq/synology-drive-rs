@@ -147,6 +147,9 @@ clear text), certificate signatures, or your NAS's public address.
 
 ## Credits
 
+Icons in the app and its menu-bar menu: [Phosphor Icons](https://phosphoricons.com) (MIT), via
+`egui-pop-phosphor`; `assets/icon/make_menu_icons.swift` renders the menu ones.
+
 The `PObject` encoder/decoder and its test vectors are adapted from
 [`sproto`](https://github.com/m1guelpf/sproto) by Miguel Piedrafita (MIT licence), and the protocol
 notes build on his [Sproto write-up](https://gist.github.com/m1guelpf/f807fea7d64b461cff455de71d76c9b2).

@@ -50,48 +50,48 @@ struct Fit {
 func appIcon(_ size: CGFloat) -> Data {
     bitmap(Int(size), Int(size)) {
         let s = size / 1024.0
-        func card(_ rect: NSRect, angle: CGFloat, radius: CGFloat, _ fill: (NSBezierPath) -> Void) {
-            let t = NSAffineTransform()
-            t.translateX(by: rect.midX * s, yBy: rect.midY * s)
-            t.rotate(byDegrees: angle)
-            t.translateX(by: -rect.midX * s, yBy: -rect.midY * s)
-            let b = NSBezierPath(roundedRect: NSRect(x: rect.minX * s, y: rect.minY * s, width: rect.width * s, height: rect.height * s),
-                                 xRadius: radius * s, yRadius: radius * s)
-            b.transform(using: t as AffineTransform)
-            fill(b)
-        }
-        let shadow = NSShadow()
-        shadow.shadowColor = rgb(20, 40, 90, 0.28)
-        shadow.shadowBlurRadius = 34 * s
-        shadow.shadowOffset = NSSize(width: 0, height: -14 * s)
-        // Back cards: blue, then teal.
-        card(NSRect(x: 250, y: 190, width: 600, height: 660), angle: -8, radius: 80) { b in
-            NSGraphicsContext.saveGraphicsState(); shadow.set()
-            rgb(16, 110, 240).setFill(); b.fill()
+        func R(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> NSRect { NSRect(x: x * s, y: y * s, width: w * s, height: h * s) }
+        // macOS icon grid: an 824 x 824 rounded square (radius ~185) centred on the 1024 canvas.
+        // Filling exactly that shape keeps macOS 26+ from putting the icon on a gray tile.
+        let tile = NSBezierPath(roundedRect: R(100, 100, 824, 824), xRadius: 185 * s, yRadius: 185 * s)
+        let tileShadow = NSShadow()
+        tileShadow.shadowColor = rgb(0, 0, 0, 0.22)
+        tileShadow.shadowBlurRadius = 20 * s
+        tileShadow.shadowOffset = NSSize(width: 0, height: -8 * s)
+        NSGraphicsContext.saveGraphicsState(); tileShadow.set()
+        rgb(250, 251, 253).setFill(); tile.fill()
+        NSGraphicsContext.restoreGraphicsState()
+        NSGradient(starting: rgb(236, 240, 246), ending: rgb(255, 255, 255))!.draw(in: tile, angle: 90)
+        // Stacked pages (colours of Synology Drive's own icon).
+        let cardShadow = NSShadow()
+        cardShadow.shadowColor = rgb(10, 50, 120, 0.22)
+        cardShadow.shadowBlurRadius = 22 * s
+        cardShadow.shadowOffset = NSSize(width: 0, height: -6 * s)
+        func card(_ r: NSRect, _ radius: CGFloat, _ paint: (NSBezierPath) -> Void) {
+            let b = NSBezierPath(roundedRect: r, xRadius: radius * s, yRadius: radius * s)
+            NSGraphicsContext.saveGraphicsState(); cardShadow.set(); rgb(255, 255, 255).setFill(); b.fill()
             NSGraphicsContext.restoreGraphicsState()
-            NSGradient(starting: rgb(10, 92, 235), ending: rgb(40, 150, 250))!.draw(in: b, angle: 90)
+            paint(b)
         }
-        card(NSRect(x: 215, y: 185, width: 600, height: 670), angle: -6, radius: 80) { b in
-            NSGradient(starting: rgb(10, 170, 220), ending: rgb(40, 230, 215))!.draw(in: b, angle: 90)
-        }
-        // Front card: white.
-        card(NSRect(x: 130, y: 170, width: 640, height: 690), angle: -3, radius: 90) { b in
-            NSGraphicsContext.saveGraphicsState(); shadow.set()
-            rgb(244, 247, 252).setFill(); b.fill()
+        card(R(330, 250, 470, 520), 56) { b in NSGradient(starting: rgb(12, 108, 233), ending: rgb(30, 130, 245))!.draw(in: b, angle: 90) }
+        card(R(290, 225, 470, 570), 56) { b in NSGradient(starting: rgb(1, 150, 225), ending: rgb(1, 175, 240))!.draw(in: b, angle: 90) }
+        card(R(200, 195, 520, 630), 60) { b in
+            rgb(255, 255, 255).setFill(); b.fill()
+            // Spine on the left edge, like a page / document.
+            NSGraphicsContext.saveGraphicsState(); b.addClip()
+            rgb(238, 242, 248).setFill(); NSBezierPath(rect: R(200, 195, 46, 630)).fill()
             NSGraphicsContext.restoreGraphicsState()
-            NSGradient(starting: rgb(232, 238, 247), ending: rgb(252, 253, 255))!.draw(in: b, angle: 90)
         }
-        // The S, as a folded ribbon: light top band, darker middle band, deep blue bottom band.
-        let f = Fit(r: NSRect(x: 225 * s, y: 255 * s, width: 450 * s, height: 515 * s))
-        NSGradient(starting: rgb(28, 214, 240), ending: rgb(40, 240, 235))!.draw(in: f.path(topBand), angle: 0)
-        NSGradient(colors: [rgb(14, 120, 235), rgb(24, 170, 245), rgb(14, 120, 235)])!.draw(in: f.path(midBand), angle: -25)
-        NSGradient(starting: rgb(10, 86, 235), ending: rgb(22, 150, 245))!.draw(in: f.path(lowBand), angle: 0)
-        // Soft shadow under each fold.
+        // The S ribbon: teal top band, cyan middle, deep blue bottom.
+        let f = Fit(r: R(300, 285, 340, 450))
+        NSGradient(starting: rgb(0, 198, 191), ending: rgb(16, 219, 212))!.draw(in: f.path(topBand), angle: 0)
+        NSGradient(starting: rgb(12, 207, 224), ending: rgb(1, 180, 253))!.draw(in: f.path(midBand), angle: -25)
+        NSGradient(starting: rgb(0, 97, 223), ending: rgb(8, 140, 255))!.draw(in: f.path(lowBand), angle: 0)
         for (a, b) in [fold1, fold2] {
             let l = NSBezierPath()
             l.move(to: f.p(a.0, a.1)); l.line(to: f.p(b.0, b.1))
-            l.lineWidth = 6 * s
-            rgb(0, 40, 120, 0.25).setStroke()
+            l.lineWidth = 5 * s
+            rgb(0, 50, 140, 0.18).setStroke()
             l.stroke()
         }
     }
