@@ -38,6 +38,9 @@ struct Cli {
     /// database), or own-then-official.
     #[arg(long, global = true, value_enum, default_value_t = AuthSource::Auto)]
     auth: AuthSource,
+    /// Which NAS connection (a name given at `sdrive login --nas NAME`); see `sdrive nas list`.
+    #[arg(long, global = true, default_value = profile::DEFAULT)]
+    nas: String,
     /// Drive folder(s) where write commands may change things (repeatable). Writes anywhere else
     /// are refused before anything is sent.
     #[arg(long = "write-root", global = true, default_value = "home/sdrive-test")]
@@ -181,6 +184,11 @@ enum Cmd {
         #[command(flatten)]
         filter: FilterArgs,
     },
+    /// Saved NAS connections (one login each; tasks pick one with --nas).
+    Nas {
+        #[command(subcommand)]
+        cmd: NasCmd,
+    },
     /// What the background syncs changed lately, file by file (newest first).
     Recent {
         /// Only this sync folder (default: all background syncs).
@@ -279,6 +287,12 @@ impl FilterArgs {
             keep_remote: self.keep_on_nas,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum NasCmd {
+    /// List the saved connections: name, account, QuickConnect ID.
+    List,
 }
 
 #[derive(Subcommand)]
@@ -424,7 +438,8 @@ fn connect(cli: &Cli) -> Result<Session> {
 
 fn connect_as(cli: &Cli, auth: AuthSource) -> Result<Session> {
     let timeout = Duration::from_secs(30);
-    let own = profile::Profile::load()?;
+    let own = profile::Profile::load_named(&cli.nas)?;
+    let is_default = cli.nas == profile::DEFAULT;
     if auth != AuthSource::Official {
         if let Some(p) = &own
             && let Some(token) = profile::load_token(&p.account())?
@@ -443,14 +458,25 @@ fn connect_as(cli: &Cli, auth: AuthSource) -> Result<Session> {
                 device_uuid: p.device_uuid.clone(),
                 timeout,
                 trace: cli.trace,
-                quickconnect: p.quickconnect.clone().or_else(official_quickconnect_id),
+                quickconnect: p
+                    .quickconnect
+                    .clone()
+                    .or_else(|| if is_default { official_quickconnect_id() } else { None }),
             })?;
             client.use_session(token, String::new());
             client.own_session = true;
             return Ok(Session { client, source: "own" });
         }
-        if auth == AuthSource::Own {
-            bail!("no saved login; run `sdrive login`");
+        if auth == AuthSource::Own || !is_default {
+            bail!(
+                "no saved login for NAS connection {:?}; run `sdrive login{}`",
+                cli.nas,
+                if is_default {
+                    String::new()
+                } else {
+                    format!(" --nas {} --host …", cli.nas)
+                }
+            );
         }
     }
     let snap = official::Snapshot::take()?;
@@ -539,9 +565,9 @@ fn run(cli: &Cli) -> Result<i32> {
             *password_stdin,
         ),
         Cmd::Logout => {
-            if let Some(p) = profile::Profile::load()? {
+            if let Some(p) = profile::Profile::load_named(&cli.nas)? {
                 profile::delete_token(&p.account())?;
-                profile::delete_profile()?;
+                profile::delete_named(&cli.nas)?;
                 eprintln!("forgot the saved login for {}", p.account());
             } else {
                 eprintln!("no saved login");
@@ -642,6 +668,38 @@ fn run(cli: &Cli) -> Result<i32> {
         ),
         Cmd::Service { cmd } => service_cmd(cli, cmd),
         Cmd::App { cmd } => app_cmd(cmd),
+        Cmd::Nas { cmd: NasCmd::List } => {
+            let mut rows = Vec::new();
+            for name in profile::list_names() {
+                if let Some(p) = profile::Profile::load_named(&name)? {
+                    let logged_in = profile::load_token(&p.account()).ok().flatten().is_some();
+                    rows.push(json!({ "name": name, "account": p.account(), "quickconnect": p.quickconnect, "logged_in": logged_in }));
+                }
+            }
+            if cli.json {
+                print_json(&json!(rows))?;
+            } else if rows.is_empty() {
+                eprintln!("no saved connection; run `sdrive login`");
+            } else {
+                for r in &rows {
+                    println!(
+                        "{:<12} {}{}{}",
+                        r["name"].as_str().unwrap_or(""),
+                        r["account"].as_str().unwrap_or(""),
+                        r["quickconnect"]
+                            .as_str()
+                            .map(|q| format!("  (QuickConnect {q})"))
+                            .unwrap_or_default(),
+                        if r["logged_in"] == true {
+                            ""
+                        } else {
+                            "  [not logged in]"
+                        }
+                    );
+                }
+            }
+            Ok(EXIT_OK)
+        }
         Cmd::Recent { local, lines } => recent_cmd(cli, local.as_deref(), *lines),
         Cmd::Mkdir { path } => {
             let mut c = connect_for_writes(cli)?;
@@ -743,8 +801,14 @@ fn login(
     accept: bool,
     password_stdin: bool,
 ) -> Result<i32> {
-    // Defaults and the known certificate pin come from the official client, if installed.
-    let official = official::Snapshot::take().ok().and_then(|s| s.connection().ok());
+    profile::check_name(&cli.nas)?;
+    // Defaults and the known certificate pin come from the official client, if installed (only
+    // for the default connection: another connection is another NAS).
+    let official = if cli.nas == profile::DEFAULT {
+        official::Snapshot::take().ok().and_then(|s| s.connection().ok())
+    } else {
+        None
+    };
     let host = host
         .or_else(|| {
             official.as_ref().map(|c| {
@@ -830,7 +894,7 @@ fn login(
         quickconnect,
     };
     profile::store_token(&p.account(), &token)?;
-    let path = p.save()?;
+    let path = p.save_named(&cli.nas)?;
     if cli.json {
         print_json(&json!({ "logged_in": p.account(), "profile": path }))?;
     } else {
@@ -2046,6 +2110,11 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
                     .map(|v| v.get_name().to_owned())
                     .unwrap_or_default(),
                 keep_on_nas: opts.filter.keep_remote,
+                nas: if cli.nas == profile::DEFAULT {
+                    String::new()
+                } else {
+                    cli.nas.clone()
+                },
             };
             let path = service::install(&spec)?;
             if cfg!(target_os = "macos") {

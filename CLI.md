@@ -28,7 +28,7 @@ binary, honest status, JSON everywhere, safe defaults.
 | `--json` | JSON output (one document; `changes --follow` prints one JSON event per line) |
 | `--auth own\|official\|auto` | which session to use: `sdrive login`'s, the official client's (read from a copy of its DB), or own-then-official (default) |
 | `--trace` | print every request/reply with secrets redacted |
-| `--profile <name>` *(planned)* | several NAS / accounts |
+| `--nas NAME` | which NAS connection (login) to use; default `default`. `sdrive login --nas office --host …` adds one, `sdrive nas list` lists them, `logout --nas NAME` removes one. Each background task remembers its connection, so tasks can sync with different NASes or accounts. Connection files: `~/.config/synology-drive-rs/profile.json` (default) and `…/nas/<name>.json`; tokens in the Keychain. |
 
 NAS paths use the names DSM and the official client show: **`home/...`** is your personal space
 (My Drive) and **`<team folder>/...`** a team folder (`photo/2020`). A leading `/` is optional.

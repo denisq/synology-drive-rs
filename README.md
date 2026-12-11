@@ -58,7 +58,8 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
 ```
 
 - `login` / `logout`: password login; the session token goes to the macOS Keychain (or Linux
-  Secret Service). Your password is never stored.
+  Secret Service). Your password is never stored. Several **NAS connections** (`--nas NAME`):
+  each sync task uses its own, so tasks can sync with different NASes or accounts.
 - `info`, `ls`, `stat`: browse your home space (`home/...`, "My Drive") and team folders
   (`<team folder>/...`).
 - **QuickConnect**: `sdrive login --host <QuickConnect ID>` finds the NAS on the LAN or, away from

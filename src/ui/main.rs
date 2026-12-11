@@ -204,6 +204,8 @@ struct TaskView {
 #[derive(Clone, Default)]
 struct Snapshot {
     account: Option<String>,
+    /// Saved NAS connections: (name, account).
+    connections: Vec<(String, String)>,
     tasks: Vec<TaskView>,
 }
 
@@ -232,7 +234,16 @@ fn read_state(local: &Path) -> StateRow {
 }
 
 fn load_snapshot() -> Snapshot {
-    let account = profile::Profile::load().ok().flatten().map(|p| p.account());
+    let connections: Vec<(String, String)> = profile::list_names()
+        .into_iter()
+        .filter_map(|n| {
+            profile::Profile::load_named(&n)
+                .ok()
+                .flatten()
+                .map(|p| (n, p.account()))
+        })
+        .collect();
+    let account = connections.first().map(|c| c.1.clone());
     let mut tasks = Vec::new();
     for spec in service::registry().unwrap_or_default().into_values() {
         let AgentState {
@@ -253,7 +264,11 @@ fn load_snapshot() -> Snapshot {
             recent,
         });
     }
-    Snapshot { account, tasks }
+    Snapshot {
+        account,
+        connections,
+        tasks,
+    }
 }
 
 /// "Download only · skips /Photos, *.mov · files up to 1.0G" for a task card.
@@ -422,6 +437,8 @@ fn direction_arg(d: Direction) -> &'static str {
 struct AddForm {
     /// Changing an installed task (folders fixed).
     editing: bool,
+    /// NAS connection (`--nas`); empty: the default one.
+    nas: String,
     local: String,
     remote: String,
     conflict: Conflict,
@@ -446,6 +463,7 @@ impl AddForm {
     fn new(spec: Option<&ServiceSpec>) -> Self {
         let mut f = Self {
             editing: spec.is_some(),
+            nas: String::new(),
             local: format!("{}/SynologyDriveTest/", std::env::var("HOME").unwrap_or_default()),
             remote: "home/sdrive-test".into(),
             conflict: Conflict::KeepBoth,
@@ -464,6 +482,7 @@ impl AddForm {
         };
         if let Some(s) = spec {
             f.local = s.local.display().to_string();
+            f.nas = s.nas.clone();
             f.remote = synology_drive_rs::paths::display(&s.remote);
             f.conflict = Conflict::from_arg(&s.conflict);
             f.outside_test_root = s.allow_any_dest;
@@ -489,6 +508,15 @@ impl AddForm {
     }
 
     /// `--exclude …`, `--max-size …`, `--direction …`, `--keep-on-nas`.
+    /// `--nas NAME` when not the default connection (a global option: goes first).
+    fn nas_args(&self) -> Vec<String> {
+        if self.nas.is_empty() || self.nas == profile::DEFAULT {
+            Vec::new()
+        } else {
+            vec!["--nas".into(), self.nas.clone()]
+        }
+    }
+
     fn filter_args(&self) -> Result<Vec<String>, String> {
         let mut a = Vec::new();
         for name in &self.unchecked {
@@ -517,6 +545,8 @@ impl AddForm {
 }
 
 struct LoginForm {
+    /// Connection name (`--nas`).
+    name: String,
     host: String,
     user: String,
     password: String,
@@ -577,6 +607,7 @@ impl App {
             .ok()
             .and_then(|s| s.connection().ok());
         let login = LoginForm {
+            name: profile::DEFAULT.into(),
             host: official
                 .as_ref()
                 .map(|c| {
@@ -649,7 +680,7 @@ impl App {
             (Page::Tasks, ph::ARROWS_CLOCKWISE, "Sync tasks"),
             (Page::Activity, ph::CLOCK_COUNTER_CLOCKWISE, "Activity"),
             (Page::Official, ph::FIRST_AID_KIT, "Official client"),
-            (Page::Account, ph::USER_CIRCLE, "Account"),
+            (Page::Account, ph::HARD_DRIVES, "NAS connections"),
         ] {
             let sel = self.page == page;
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
@@ -781,7 +812,11 @@ impl App {
                             ui.label(spec.local.display().to_string());
                             ui.end_row();
                             ui.label(RichText::new("NAS").color(p.text2));
-                            ui.label(synology_drive_rs::paths::display(&spec.remote));
+                            ui.label(if spec.nas.is_empty() {
+                                synology_drive_rs::paths::display(&spec.remote)
+                            } else {
+                                format!("{}  ·  {}", spec.nas, synology_drive_rs::paths::display(&spec.remote))
+                            });
                             ui.end_row();
                             let rules = task_rules(spec);
                             if !rules.is_empty() {
@@ -1059,41 +1094,100 @@ impl App {
     fn account_page(&mut self, ui: &mut egui::Ui) {
         let p = pal(ui);
         let ctx = ui.ctx().clone();
-        ui.heading(RichText::new("Account").strong());
-        let account = self.snap.lock().unwrap().account.clone();
-        card_frame(ui).show(ui, |ui| {
-            ui.set_width(ui.available_width().min(560.0));
-            match &account {
-                Some(a) => {
-                    ui.label(RichText::new(format!("Logged in as {a}")).strong());
-                    ui.label(RichText::new("The session token is in your Keychain; your password is not stored.").color(p.text2));
-                    if ui.button("Log out").clicked() {
-                        self.act(&ctx, vec!["logout".into()]);
+        ui.heading(RichText::new("NAS connections").strong());
+        ui.label(
+            RichText::new(
+                "One login per NAS (or per account). Each sync task uses one connection, so tasks can sync with different NASes.",
+            )
+            .color(p.text2),
+        );
+        ui.add_space(6.0);
+        let connections = self.snap.lock().unwrap().connections.clone();
+        if !connections.is_empty() {
+            card_frame(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width().min(640.0));
+                for (i, (name, account)) in connections.iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
                     }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(ph::HARD_DRIVES).size(18.0).color(p.accent));
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(name).strong());
+                            ui.label(RichText::new(account).size(12.0).color(p.text2));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button(with_icon(ph::SIGN_OUT, "Log Out")).clicked() {
+                                self.act(&ctx, vec!["--nas".into(), name.clone(), "logout".into()]);
+                            }
+                            if ui.button(with_icon(ph::ARROWS_CLOCKWISE, "Log In Again")).clicked() {
+                                self.login.name = name.clone();
+                                if let Some((u, h)) = account.split_once('@') {
+                                    self.login.user = u.to_owned();
+                                    self.login.host = h.rsplit_once(':').map(|x| x.0).unwrap_or(h).to_owned();
+                                }
+                            }
+                        });
+                    });
                 }
-                None => {
-                    ui.label(RichText::new("Log in to your NAS").strong());
-                    ui.label(RichText::new("Your password is passed to sdrive once and never stored; only the session token is kept, in the Keychain.").color(p.text2));
-                }
-            }
-            ui.add_space(8.0);
-            let f = &mut self.login;
-            egui::Grid::new("login").min_row_height(22.0).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("NAS address");
-                ui.add(egui::TextEdit::singleline(&mut f.host).desired_width(280.0));
-                ui.end_row();
-                ui.label("DSM user");
-                ui.add(egui::TextEdit::singleline(&mut f.user).desired_width(280.0));
-                ui.end_row();
-                ui.label("Password");
-                ui.add(egui::TextEdit::singleline(&mut f.password).password(true).desired_width(280.0));
-                ui.end_row();
-                ui.label("2-factor code");
-                ui.add(egui::TextEdit::singleline(&mut f.otp).hint_text("only if your account uses one").desired_width(280.0));
-                ui.end_row();
+                ui.label(
+                    RichText::new("Session tokens are in your Keychain; passwords are never stored.")
+                        .size(11.5)
+                        .color(p.text2),
+                );
             });
-            ui.checkbox(&mut f.trust_cert, "Trust this NAS's certificate (needed if the official client never connected to it)");
-            if f.running && let Some(r) = f.result.lock().unwrap().clone() {
+            ui.add_space(10.0);
+        }
+        card_frame(ui).show(ui, |ui| {
+            ui.set_width(ui.available_width().min(640.0));
+            let f = &mut self.login;
+            let exists = connections.iter().any(|c| c.0 == f.name.trim());
+            ui.label(RichText::new(if exists { "Log in again" } else { "Add a NAS connection" }).strong());
+            ui.add_space(4.0);
+            egui::Grid::new("login")
+                .min_row_height(22.0)
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Connection name");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut f.name)
+                            .hint_text("e.g. home, office")
+                            .desired_width(280.0),
+                    );
+                    ui.end_row();
+                    ui.label("NAS address");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut f.host)
+                            .hint_text("IP, host name or QuickConnect ID")
+                            .desired_width(280.0),
+                    );
+                    ui.end_row();
+                    ui.label("DSM user");
+                    ui.add(egui::TextEdit::singleline(&mut f.user).desired_width(280.0));
+                    ui.end_row();
+                    ui.label("Password");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut f.password)
+                            .password(true)
+                            .desired_width(280.0),
+                    );
+                    ui.end_row();
+                    ui.label("2-factor code");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut f.otp)
+                            .hint_text("only if your account uses one")
+                            .desired_width(280.0),
+                    );
+                    ui.end_row();
+                });
+            ui.checkbox(
+                &mut f.trust_cert,
+                "Trust this NAS's certificate (needed if the official client never connected to it)",
+            );
+            if f.running
+                && let Some(r) = f.result.lock().unwrap().clone()
+            {
                 f.running = false;
                 f.password.clear();
                 self.toast = Some(match r {
@@ -1101,9 +1195,19 @@ impl App {
                     Err(e) => (e, true, Instant::now()),
                 });
             }
-            let label = if f.running { "Logging in…" } else if account.is_some() { "Log in again" } else { "Log in" };
-            if ui.add_enabled(!f.running && !f.password.is_empty(), primary(label)).clicked() {
-                let mut args = vec!["login".into(), "--host".into(), f.host.clone(), "--user".into(), f.user.clone(), "--password-stdin".into()];
+            let label = if f.running { "Logging in…" } else { "Log In" };
+            let ready = !f.running && !f.password.is_empty() && !f.name.trim().is_empty() && !f.host.trim().is_empty();
+            if ui.add_enabled(ready, primary(&with_icon(ph::SIGN_IN, label))).clicked() {
+                let mut args = vec![
+                    "--nas".into(),
+                    f.name.trim().to_owned(),
+                    "login".into(),
+                    "--host".into(),
+                    f.host.trim().to_owned(),
+                    "--user".into(),
+                    f.user.trim().to_owned(),
+                    "--password-stdin".into(),
+                ];
                 if !f.otp.trim().is_empty() {
                     args.extend(["--otp".into(), f.otp.trim().to_owned()]);
                 }
@@ -1111,12 +1215,18 @@ impl App {
                     args.push("--accept-cert".into());
                 }
                 f.running = true;
-                spawn_cli(args, Some(std::mem::take(&mut f.password)), f.result.clone(), ctx.clone());
+                spawn_cli(
+                    args,
+                    Some(std::mem::take(&mut f.password)),
+                    f.result.clone(),
+                    ctx.clone(),
+                );
             }
         });
     }
 
     fn add_dialog(&mut self, ctx: &egui::Context) {
+        let connections = self.snap.lock().unwrap().connections.clone();
         let Some(f) = &mut self.add else { return };
         let mut close = false;
         // Folder list from the NAS (for selective sync).
@@ -1159,6 +1269,21 @@ impl App {
                         });
                     });
                     ui.end_row();
+                    if connections.len() > 1 || (!f.nas.is_empty() && f.nas != profile::DEFAULT) {
+                        ui.label("NAS connection");
+                        let shown = if f.nas.is_empty() { profile::DEFAULT.to_owned() } else { f.nas.clone() };
+                        ui.add_enabled_ui(!f.editing, |ui| {
+                            egui::ComboBox::from_id_salt("nas").width(330.0).selected_text(&shown).show_ui(ui, |ui| {
+                                for (name, account) in &connections {
+                                    if ui.selectable_label(shown == *name, format!("{name}  ·  {account}")).clicked() {
+                                        f.nas = if name == profile::DEFAULT { String::new() } else { name.clone() };
+                                        f.folders = None;
+                                    }
+                                }
+                            });
+                        });
+                        ui.end_row();
+                    }
                     ui.label("Folder on the NAS");
                     ui.add_enabled(
                         !f.editing,
@@ -1192,8 +1317,10 @@ impl App {
                             let label = if f.listing_running { "Loading…" } else { "Choose folders…" };
                             if ui.add_enabled(!f.listing_running && !f.remote.trim().is_empty(), egui::Button::new(label)).clicked() {
                                 f.listing_running = true;
+                                let mut args = f.nas_args();
+                                args.extend(["--json".into(), "ls".into(), f.remote.trim().to_owned()]);
                                 spawn_cli(
-                                    vec!["--json".into(), "ls".into(), f.remote.trim().to_owned()],
+                                    args,
                                     None,
                                     f.listing.clone(),
                                     ctx.clone(),
@@ -1261,7 +1388,8 @@ impl App {
                             Err(e) => *f.result.lock().unwrap() = Some(Err(e)),
                             Ok(filters) => {
                                 let remote = f.remote.trim().trim_end_matches('/').to_owned();
-                                let mut args = vec![
+                                let mut args = f.nas_args();
+                                args.extend([
                                     "--write-root".into(),
                                     remote.clone(),
                                     "service".into(),
@@ -1270,7 +1398,7 @@ impl App {
                                     remote,
                                     "--conflict".into(),
                                     f.conflict.arg().into(),
-                                ];
+                                ]);
                                 if f.merge_existing {
                                     args.push("--init-existing".into());
                                 }

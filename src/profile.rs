@@ -1,4 +1,5 @@
-//! This CLI's own login profile: non-secret settings in a JSON file, the session token in the
+//! This CLI's own logins ("NAS connections"): non-secret settings in a JSON file per connection,
+//! the session token in the
 //! OS credential store (macOS Keychain via `security`, Linux Secret Service via `secret-tool`).
 //! The token is passed to those tools on stdin, never on the command line. Passwords are never
 //! stored anywhere.
@@ -33,13 +34,51 @@ pub fn config_dir() -> PathBuf {
     home.join(".config").join(SERVICE)
 }
 
-fn profile_path() -> PathBuf {
-    config_dir().join("profile.json")
+/// The connection used when none is named (`profile.json`, the only one before named connections).
+pub const DEFAULT: &str = "default";
+
+/// `default` -> `profile.json`; any other name -> `nas/<name>.json`.
+fn profile_path_of(name: &str) -> PathBuf {
+    if name.is_empty() || name == DEFAULT {
+        config_dir().join("profile.json")
+    } else {
+        config_dir().join("nas").join(format!("{name}.json"))
+    }
+}
+
+/// A connection name: letters, digits, `-` and `_` (it becomes a file name).
+pub fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.len() > 40 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        bail!("bad connection name {name:?}: use letters, digits, '-' or '_'");
+    }
+    Ok(())
+}
+
+/// Names of the saved connections (`default` first when it exists).
+pub fn list_names() -> Vec<String> {
+    let mut names = Vec::new();
+    if profile_path_of(DEFAULT).exists() {
+        names.push(DEFAULT.to_owned());
+    }
+    let mut more: Vec<String> = std::fs::read_dir(config_dir().join("nas"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_owned))
+        .collect();
+    more.sort();
+    names.extend(more);
+    names
 }
 
 impl Profile {
+    /// The default connection.
     pub fn load() -> Result<Option<Self>> {
-        let p = profile_path();
+        Self::load_named(DEFAULT)
+    }
+
+    pub fn load_named(name: &str) -> Result<Option<Self>> {
+        let p = profile_path_of(name);
         if !p.exists() {
             return Ok(None);
         }
@@ -50,9 +89,13 @@ impl Profile {
     }
 
     pub fn save(&self) -> Result<PathBuf> {
-        let dir = config_dir();
-        std::fs::create_dir_all(&dir)?;
-        let p = profile_path();
+        self.save_named(DEFAULT)
+    }
+
+    pub fn save_named(&self, name: &str) -> Result<PathBuf> {
+        check_name(name)?;
+        let p = profile_path_of(name);
+        std::fs::create_dir_all(p.parent().context("no parent")?)?;
         std::fs::write(&p, serde_json::to_string_pretty(self)?)?;
         Ok(p)
     }
@@ -63,7 +106,11 @@ impl Profile {
 }
 
 pub fn delete_profile() -> Result<()> {
-    let p = profile_path();
+    delete_named(DEFAULT)
+}
+
+pub fn delete_named(name: &str) -> Result<()> {
+    let p = profile_path_of(name);
     if p.exists() {
         std::fs::remove_file(p)?;
     }
