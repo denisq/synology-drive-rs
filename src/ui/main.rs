@@ -506,6 +506,12 @@ mod reopen {
     }
 }
 
+/// "this run would delete N item(s) (> --max-deletes …)": the N the user may approve.
+fn deletes_blocked(err: &str) -> Option<usize> {
+    let rest = err.split("would delete ").nth(1)?;
+    rest.split(' ').next()?.parse().ok()
+}
+
 /// Errors that mean the NAS session is gone: the task needs "Log In Again".
 fn needs_login(err: &str) -> bool {
     [
@@ -1248,8 +1254,34 @@ impl App {
                             .on_hover_text(t.pid.map(|x| format!("background agent: pid {x}")).unwrap_or_default());
                             ui.end_row();
                         });
-                    if !t.last_error.is_empty() {
+                    let blocked = deletes_blocked(&t.last_error);
+                    if !t.last_error.is_empty() && blocked.is_none() {
                         ui.label(RichText::new(&t.last_error).color(p.red));
+                    }
+                    if let Some(n) = blocked {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Safety stop: this sync would delete {n} items, more than {} at once. Check it was \
+                                     you; deleted files go to the Drive recycle bin (NAS side) or to .trash in the folder \
+                                     (Mac side).",
+                                    spec.max_deletes
+                                ))
+                                .color(p.red),
+                            );
+                            if ui.button(with_icon(ph::TRASH, &format!("Allow Deleting {n} Items"))).clicked() {
+                                let dir = spec.local.join(".sdrive");
+                                let r = std::fs::write(
+                                    dir.join(synology_drive_rs::sync::APPROVE_DELETES_FILE),
+                                    n.to_string(),
+                                )
+                                .and_then(|_| std::fs::write(dir.join(synology_drive_rs::watch::WAKE_FILE), "approve"));
+                                self.toast = Some(match r {
+                                    Ok(()) => (format!("Approved; {n} deletions go ahead on the next pass"), false, Instant::now()),
+                                    Err(e) => (format!("Could not approve: {e}"), true, Instant::now()),
+                                });
+                            }
+                        });
                     }
                     if needs_login(&t.last_error) {
                         ui.horizontal(|ui| {

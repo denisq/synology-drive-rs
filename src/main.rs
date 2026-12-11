@@ -2226,10 +2226,21 @@ impl SyncCtx {
             }
         }
         if deletes > o.max_deletes {
-            bail!(
-                "this run would delete {deletes} item(s) (> --max-deletes {}); review with --dry-run and raise the limit if intended",
-                o.max_deletes
-            );
+            // The app's "Allow Deleting N Items" writes `.sdrive/approve-deletes` = N: one pass with
+            // up to N deletions goes through, then the usual limit applies again.
+            let approval = dest.join(".sdrive").join(synology_drive_rs::sync::APPROVE_DELETES_FILE);
+            let approved: usize = std::fs::read_to_string(&approval)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            if o.dry_run || approved < deletes {
+                bail!(
+                    "this run would delete {deletes} item(s) (> --max-deletes {}); review with --dry-run and raise the limit if intended",
+                    o.max_deletes
+                );
+            }
+            let _ = std::fs::remove_file(&approval);
+            eprintln!("deleting {deletes} item(s): approved in the app");
         }
         if o.dry_run {
             let (n, bytes) = plan.transfers();

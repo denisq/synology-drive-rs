@@ -159,6 +159,7 @@ clear text), certificate signatures, or your NAS's public address.
 - [PROTOCOL.md](PROTOCOL.md): the wire protocol (framing, `PObject` encoding, actions, change journal), with what was verified live.
 - [CURRENT-CLIENT.md](CURRENT-CLIENT.md): how the official macOS client is organised, and why its status can be wrong.
 - [CLI.md](CLI.md): the CLI design and roadmap (download, two-way sync, background service).
+- [TESTING.md](TESTING.md): how to move from the official client to SDrive step by step, and what to put it through.
 
 ## Credits
 

@@ -27,6 +27,10 @@ use crate::mirror::{self, Mirror, Outcome, RemoteEntry, StateRow};
 // Local scan
 // ---------------------------------------------------------------------------------------------
 
+/// In a sync's `.sdrive/`: how many deletions the user approved for the next pass (over the
+/// `--max-deletes` limit), written by the app's "Allow Deleting N Items".
+pub const APPROVE_DELETES_FILE: &str = "approve-deletes";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LocalEntry {
     pub rel: String,
