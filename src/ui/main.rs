@@ -197,6 +197,8 @@ struct TaskView {
     last_result: String,
     last_error: String,
     files: u64,
+    /// Scheduled tasks (backups): next run, unix time.
+    next_run: Option<u64>,
     /// Newest first.
     recent: Vec<synology_drive_rs::recent::Change>,
 }
@@ -209,13 +211,13 @@ struct Snapshot {
     tasks: Vec<TaskView>,
 }
 
-type StateRow = (Option<u64>, Option<u64>, String, String, u64);
+type StateRow = (Option<u64>, Option<u64>, String, String, u64, Option<u64>);
 
 /// Read a pair's state database without writing to it.
 fn read_state(local: &Path) -> StateRow {
     let db = local.join(".sdrive/state.sqlite");
     let Ok(c) = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return (None, None, String::new(), String::new(), 0);
+        return (None, None, String::new(), String::new(), 0, None);
     };
     let meta = |k: &str| -> String {
         c.query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| r.get::<_, String>(0))
@@ -230,6 +232,7 @@ fn read_state(local: &Path) -> StateRow {
         meta("last_result"),
         meta("last_error"),
         files as u64,
+        meta("next_run").parse().ok(),
     )
 }
 
@@ -249,7 +252,7 @@ fn load_snapshot() -> Snapshot {
         let AgentState {
             loaded, running, pid, ..
         } = service::state(&spec.label);
-        let (last_check, last_sync, last_result, last_error, files) = read_state(&spec.local);
+        let (last_check, last_sync, last_result, last_error, files, next_run) = read_state(&spec.local);
         let recent = synology_drive_rs::recent::read(&spec.local, 100);
         tasks.push(TaskView {
             spec: Some(spec),
@@ -261,6 +264,7 @@ fn load_snapshot() -> Snapshot {
             last_result,
             last_error,
             files,
+            next_run,
             recent,
         });
     }
@@ -274,7 +278,9 @@ fn load_snapshot() -> Snapshot {
 /// "Download only · skips /Photos, *.mov · files up to 1.0G" for a task card.
 fn task_rules(s: &ServiceSpec) -> String {
     let mut parts = Vec::new();
-    match s.direction.as_str() {
+    // A backup's direction and delete rule are what "Backup" means: not repeated here.
+    let backup = s.kind == "backup";
+    match if backup { "" } else { s.direction.as_str() } {
         "download-only" => parts.push("Download only".to_owned()),
         "upload-only" => parts.push("Upload only".to_owned()),
         _ => {}
@@ -285,7 +291,7 @@ fn task_rules(s: &ServiceSpec) -> String {
     if let Some(m) = s.max_size {
         parts.push(format!("files up to {}", fmt::size(m)));
     }
-    if s.keep_on_nas {
+    if s.keep_on_nas && !backup {
         parts.push("local deletes kept on NAS".into());
     }
     parts.join("  ·  ")
@@ -433,10 +439,51 @@ fn direction_arg(d: Direction) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum When {
+    Continuous,
+    Hourly,
+    Daily,
+}
+
+/// "today 14:00", "tomorrow 03:00" or "2026-12-14 03:00" in local time.
+fn local_when(ts: u64) -> String {
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let off = *OFFSET.get_or_init(synology_drive_rs::sync::local_utc_offset);
+    let local = |t: u64| (t as i64 + off).max(0) as u64;
+    let (day, today) = (local(ts) / 86_400, local(now()) / 86_400);
+    let full = fmt::utc(local(ts));
+    let hm = full.rsplit(' ').next().unwrap_or("").to_owned();
+    match day.saturating_sub(today) {
+        0 => format!("today {hm}"),
+        1 => format!("tomorrow {hm}"),
+        _ => full,
+    }
+}
+
+/// What to restore, from where, to where.
+struct RestoreForm {
+    spec: ServiceSpec,
+    /// A file or folder inside the task ("" = everything).
+    path: String,
+    /// Into another folder instead of the task's own folder.
+    elsewhere: bool,
+    to: String,
+    overwrite: bool,
+    result: Shared<Option<Result<String, String>>>,
+    running: bool,
+}
+
 /// The "new sync task" form, also used to change an existing task's options.
 struct AddForm {
     /// Changing an installed task (folders fixed).
     editing: bool,
+    /// A backup task (this Mac -> NAS, nothing deleted on the NAS) instead of a sync.
+    backup: bool,
+    /// When a backup runs.
+    when: When,
+    /// HH:MM for a daily backup.
+    daily_at: String,
     /// NAS connection (`--nas`); empty: the default one.
     nas: String,
     local: String,
@@ -463,6 +510,9 @@ impl AddForm {
     fn new(spec: Option<&ServiceSpec>) -> Self {
         let mut f = Self {
             editing: spec.is_some(),
+            backup: false,
+            when: When::Continuous,
+            daily_at: "03:00".into(),
             nas: String::new(),
             local: format!("{}/SynologyDriveTest/", std::env::var("HOME").unwrap_or_default()),
             remote: "home/sdrive-test".into(),
@@ -492,6 +542,15 @@ impl AddForm {
                 _ => Direction::TwoWay,
             };
             f.keep_on_nas = s.keep_on_nas;
+            f.backup = s.kind == "backup";
+            match synology_drive_rs::sync::Schedule::parse(&s.schedule) {
+                Ok(synology_drive_rs::sync::Schedule::Hourly) => f.when = When::Hourly,
+                Ok(synology_drive_rs::sync::Schedule::Daily { hour, minute }) => {
+                    f.when = When::Daily;
+                    f.daily_at = format!("{hour:02}:{minute:02}");
+                }
+                _ => {}
+            }
             f.max_size = s.max_size.map(fmt::size).unwrap_or_default();
             let mut patterns = Vec::new();
             for e in &s.exclude {
@@ -533,6 +592,20 @@ impl AddForm {
             a.push("--max-size".into());
             a.push(bytes.to_string());
         }
+        if self.backup {
+            a.push("--backup".into());
+            let sched = match self.when {
+                When::Continuous => None,
+                When::Hourly => Some("hourly".to_owned()),
+                When::Daily => Some(format!("daily@{}", self.daily_at.trim())),
+            };
+            if let Some(x) = sched {
+                synology_drive_rs::sync::Schedule::parse(&x)?;
+                a.push("--schedule".into());
+                a.push(x);
+            }
+            return Ok(a);
+        }
         if self.direction != Direction::TwoWay {
             a.push("--direction".into());
             a.push(direction_arg(self.direction).into());
@@ -561,6 +634,7 @@ struct App {
     snap: Shared<Snapshot>,
     add: Option<AddForm>,
     confirm_remove: Option<ServiceSpec>,
+    restore: Option<RestoreForm>,
     login: LoginForm,
     activity_label: Option<String>,
     /// Activity page: the raw agent log instead of the list of changes.
@@ -638,6 +712,7 @@ impl App {
             snap,
             add: None,
             confirm_remove: None,
+            restore: None,
             login,
             activity_label: None,
             activity_log: false,
@@ -677,7 +752,7 @@ impl App {
         // Fixed-geometry rows (icon column, label column) painted by hand, like a macOS source
         // list: selection and hover change only the background, never the layout.
         for (page, icon, name) in [
-            (Page::Tasks, ph::ARROWS_CLOCKWISE, "Sync tasks"),
+            (Page::Tasks, ph::ARROWS_CLOCKWISE, "Tasks"),
             (Page::Activity, ph::CLOCK_COUNTER_CLOCKWISE, "Activity"),
             (Page::Official, ph::FIRST_AID_KIT, "Official client"),
             (Page::Account, ph::HARD_DRIVES, "NAS connections"),
@@ -740,9 +815,9 @@ impl App {
         let p = pal(ui);
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
-            ui.heading(RichText::new("Sync tasks").strong());
+            ui.heading(RichText::new("Tasks").strong());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add(primary(&with_icon(ph::PLUS, "New Sync Task"))).clicked() {
+                if ui.add(primary(&with_icon(ph::PLUS, "New Task"))).clicked() {
                     self.add = Some(AddForm::new(None));
                 }
             });
@@ -792,6 +867,20 @@ impl App {
                             .map(|n| n.to_string_lossy().into_owned())
                             .unwrap_or_default();
                         ui.label(RichText::new(name).size(16.0).strong());
+                        if spec.kind == "backup" {
+                            egui::Frame::new()
+                                .stroke(Stroke::new(1.0, p.accent))
+                                .corner_radius(9)
+                                .inner_margin(egui::Margin::symmetric(8, 1))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().interact_size.y = 0.0;
+                                    ui.label(
+                                        RichText::new(with_icon(ph::CLOUD_ARROW_UP, "Backup"))
+                                            .size(11.5)
+                                            .color(p.accent),
+                                    );
+                                });
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             egui::Frame::new()
                                 .fill(color)
@@ -818,6 +907,21 @@ impl App {
                                 format!("{}  ·  {}", spec.nas, synology_drive_rs::paths::display(&spec.remote))
                             });
                             ui.end_row();
+                            if spec.kind == "backup" {
+                                ui.label(RichText::new("Schedule").color(p.text2));
+                                let when = match synology_drive_rs::sync::Schedule::parse(&spec.schedule) {
+                                    Ok(synology_drive_rs::sync::Schedule::Hourly) => "Every hour".to_owned(),
+                                    Ok(synology_drive_rs::sync::Schedule::Daily { hour, minute }) => {
+                                        format!("Every day at {hour:02}:{minute:02}")
+                                    }
+                                    _ => "On every change".to_owned(),
+                                };
+                                ui.label(match (spec.schedule.is_empty(), t.next_run) {
+                                    (false, Some(n)) if !spec.paused => format!("{when}  ·  next: {}", local_when(n)),
+                                    _ => when,
+                                });
+                                ui.end_row();
+                            }
                             let rules = task_rules(spec);
                             if !rules.is_empty() {
                                 ui.label(RichText::new("Options").color(p.text2));
@@ -840,8 +944,19 @@ impl App {
                         ui.label(RichText::new(&t.last_error).color(p.red));
                     }
                     let local = spec.local.display().to_string();
-                    ui.horizontal(|ui| {
-                        if !spec.paused && ui.button(with_icon(ph::ARROWS_CLOCKWISE, "Sync Now")).clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        if !spec.paused
+                            && ui
+                                .button(with_icon(
+                                    ph::ARROWS_CLOCKWISE,
+                                    if spec.kind == "backup" {
+                                        "Back Up Now"
+                                    } else {
+                                        "Sync Now"
+                                    },
+                                ))
+                                .clicked()
+                        {
                             self.act(&ctx, vec!["service".into(), "sync".into(), local.clone()]);
                         }
                         if spec.paused {
@@ -854,6 +969,26 @@ impl App {
                         if ui.button(with_icon(ph::FOLDER_OPEN, "Open Folder")).clicked() {
                             let _ = Command::new("open").arg(&spec.local).spawn();
                         }
+                        if spec.kind == "backup"
+                            && ui.button(with_icon(ph::CLOCK_COUNTER_CLOCKWISE, "Restore…")).clicked()
+                        {
+                            self.restore = Some(RestoreForm {
+                                spec: spec.clone(),
+                                path: String::new(),
+                                elsewhere: false,
+                                to: format!(
+                                    "{}/Downloads/{} (restored)",
+                                    std::env::var("HOME").unwrap_or_default(),
+                                    spec.local
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default()
+                                ),
+                                overwrite: false,
+                                result: Arc::new(Mutex::new(None)),
+                                running: false,
+                            });
+                        }
                         if ui.button(with_icon(ph::SLIDERS_HORIZONTAL, "Options…")).clicked() {
                             self.add = Some(AddForm::new(Some(spec)));
                         }
@@ -863,14 +998,12 @@ impl App {
                             self.activity_log = true;
                             self.page = Page::Activity;
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .button(RichText::new(with_icon(ph::TRASH, "Remove")).color(p.red))
-                                .clicked()
-                            {
-                                self.confirm_remove = Some(spec.clone());
-                            }
-                        });
+                        if ui
+                            .button(RichText::new(with_icon(ph::TRASH, "Remove")).color(p.red))
+                            .clicked()
+                        {
+                            self.confirm_remove = Some(spec.clone());
+                        }
                     });
                     if !t.loaded && !spec.paused {
                         ui.label(
@@ -1252,8 +1385,27 @@ impl App {
             .show(ctx, |ui| {
                 let p = pal(ui);
                 ui.set_width(600.0);
-                ui.heading(if f.editing { "Sync task options" } else { "New sync task" });
-                ui.label(RichText::new("Keeps a folder on this Mac and a folder on your NAS identical, in the background.").color(p.text2));
+                ui.heading(match (f.editing, f.backup) {
+                    (true, true) => "Backup options",
+                    (true, false) => "Sync task options",
+                    (false, _) => "New task",
+                });
+                ui.add_enabled_ui(!f.editing, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut f.backup, false, with_icon(ph::ARROWS_CLOCKWISE, "Sync"));
+                        ui.selectable_value(&mut f.backup, true, with_icon(ph::CLOUD_ARROW_UP, "Backup"));
+                    });
+                });
+                ui.label(
+                    RichText::new(if f.backup {
+                        "Backup: copies this Mac's folder to the NAS. Files you delete or change here stay on the NAS \
+                         (older versions in Drive's version history); nothing is ever deleted on either side. \
+                         Get files back with Restore."
+                    } else {
+                        "Sync: keeps a folder on this Mac and a folder on the NAS identical, both ways, in the background."
+                    })
+                    .color(p.text2),
+                );
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 220.0).show(ui, |ui| {
                 egui::Grid::new("add_grid").min_row_height(22.0).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
@@ -1290,6 +1442,25 @@ impl App {
                         egui::TextEdit::singleline(&mut f.remote).hint_text("home/… or <team folder>/…").desired_width(330.0),
                     );
                     ui.end_row();
+                    if f.backup {
+                        ui.label("When");
+                        ui.horizontal(|ui| {
+                            egui::ComboBox::from_id_salt("when").width(200.0).selected_text(match f.when {
+                                When::Continuous => "On every change",
+                                When::Hourly => "Every hour",
+                                When::Daily => "Every day at",
+                            }).show_ui(ui, |ui| {
+                                ui.selectable_value(&mut f.when, When::Continuous, "On every change");
+                                ui.selectable_value(&mut f.when, When::Hourly, "Every hour");
+                                ui.selectable_value(&mut f.when, When::Daily, "Every day at");
+                            });
+                            if f.when == When::Daily {
+                                ui.add(egui::TextEdit::singleline(&mut f.daily_at).hint_text("HH:MM").desired_width(70.0));
+                            }
+                        });
+                        ui.end_row();
+                    }
+                    if !f.backup {
                     ui.label("Sync direction");
                     egui::ComboBox::from_id_salt("direction").width(330.0).selected_text(direction_label(f.direction)).show_ui(ui, |ui| {
                         for d in [Direction::TwoWay, Direction::DownloadOnly, Direction::UploadOnly] {
@@ -1304,6 +1475,7 @@ impl App {
                         }
                     });
                     ui.end_row();
+                    }
                     ui.label("Skip files larger than");
                     ui.add(egui::TextEdit::singleline(&mut f.max_size).hint_text("no limit (e.g. 500M, 2G)").desired_width(160.0));
                     ui.end_row();
@@ -1360,7 +1532,9 @@ impl App {
                 ui.label("Also skip (one per line: a name like *.mov or node_modules, or a path like /Photos/2019)");
                 ui.add(egui::TextEdit::multiline(&mut f.patterns).desired_rows(2).desired_width(f32::INFINITY));
                 ui.add_space(4.0);
-                ui.checkbox(&mut f.keep_on_nas, "Keep files on the NAS when I delete them on this Mac");
+                if !f.backup {
+                    ui.checkbox(&mut f.keep_on_nas, "Keep files on the NAS when I delete them on this Mac");
+                }
                 if !f.editing {
                     ui.checkbox(&mut f.merge_existing, "The Mac folder already contains files (merge them; the first sync never deletes)");
                 }
@@ -1426,6 +1600,105 @@ impl App {
                 self.toast = Some((msg.into(), false, Instant::now()));
             }
             self.add = None;
+        }
+    }
+
+    fn restore_dialog(&mut self, ctx: &egui::Context) {
+        let Some(f) = &mut self.restore else { return };
+        let mut close = false;
+        let m = egui::Modal::new(egui::Id::unique("restore"))
+            .frame(
+                egui::Frame::popup(&ctx.global_style())
+                    .inner_margin(egui::Margin::same(20))
+                    .corner_radius(12),
+            )
+            .show(ctx, |ui| {
+                let p = pal(ui);
+                ui.set_width(560.0);
+                ui.heading("Restore from the NAS");
+                ui.label(
+                    RichText::new(format!(
+                        "Copies files back from {} on the NAS. Nothing on the NAS changes.",
+                        synology_drive_rs::paths::display(&f.spec.remote)
+                    ))
+                    .color(p.text2),
+                );
+                ui.add_space(8.0);
+                egui::Grid::new("restore_grid")
+                    .min_row_height(22.0)
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("What");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut f.path)
+                                .hint_text("everything, or a file/folder like docs/report.txt")
+                                .desired_width(360.0),
+                        );
+                        ui.end_row();
+                        ui.label("Where");
+                        ui.vertical(|ui| {
+                            ui.radio_value(&mut f.elsewhere, false, format!("Back into {}", f.spec.local.display()));
+                            ui.radio_value(&mut f.elsewhere, true, "Into another folder");
+                            if f.elsewhere {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::TextEdit::singleline(&mut f.to).desired_width(280.0));
+                                    if ui.button("Choose…").clicked()
+                                        && let Some(d) = rfd::FileDialog::new().set_title("Restore into").pick_folder()
+                                    {
+                                        f.to = d.display().to_string();
+                                    }
+                                });
+                            }
+                        });
+                        ui.end_row();
+                    });
+                ui.checkbox(
+                    &mut f.overwrite,
+                    "Replace files that already exist (default: keep them, restore only what is missing)",
+                );
+                ui.add_space(8.0);
+                if f.running
+                    && let Some(r) = f.result.lock().unwrap().clone()
+                {
+                    f.running = false;
+                    if r.is_ok() {
+                        close = true;
+                    }
+                }
+                if let Some(Err(e)) = f.result.lock().unwrap().as_ref() {
+                    ui.label(RichText::new(e).color(p.red));
+                }
+                ui.horizontal(|ui| {
+                    let label = if f.running { "Restoring…" } else { "Restore" };
+                    if ui
+                        .add_enabled(!f.running, primary(&with_icon(ph::CLOCK_COUNTER_CLOCKWISE, label)))
+                        .clicked()
+                    {
+                        let mut args = vec!["restore".into(), f.spec.local.display().to_string()];
+                        if !f.path.trim().is_empty() {
+                            args.push(f.path.trim().to_owned());
+                        }
+                        if f.elsewhere {
+                            args.extend(["--to".into(), f.to.trim().to_owned()]);
+                        }
+                        if f.overwrite {
+                            args.push("--overwrite".into());
+                        }
+                        f.running = true;
+                        spawn_cli(args, None, f.result.clone(), ctx.clone());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close || (m.should_close() && !f.running) {
+            if let Some(Ok(t)) = f.result.lock().unwrap().as_ref() {
+                let last = t.lines().last().unwrap_or("Restored").to_owned();
+                self.toast = Some((last, false, Instant::now()));
+            }
+            self.restore = None;
         }
     }
 
@@ -1585,6 +1858,7 @@ impl eframe::App for App {
             });
         self.add_dialog(&ctx);
         self.remove_dialog(&ctx);
+        self.restore_dialog(&ctx);
     }
 }
 

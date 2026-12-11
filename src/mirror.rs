@@ -1384,3 +1384,93 @@ mod tests {
         fs::remove_dir_all(&dest).unwrap();
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Restore (from a backup on the NAS)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Default, Serialize)]
+pub struct RestoreOutcome {
+    pub restored: Vec<String>,
+    /// Already present locally (not overwritten).
+    pub skipped: Vec<String>,
+    pub failed: Vec<String>,
+    pub bytes: u64,
+}
+
+/// Copy `remote_root` (a folder on the NAS) into `to`, file by file, MD4-checked, with the server
+/// modification times. Files that already exist in `to` are left alone unless `overwrite`.
+/// Nothing on the NAS changes; nothing outside `to` is written.
+pub fn restore(
+    client: &mut Client,
+    remote_root: &str,
+    to: &Path,
+    overwrite: bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<RestoreOutcome> {
+    let tree = walk(client, remote_root, 1_000_000, &mut Vec::new())?;
+    restore_entries(client, &tree, to, overwrite, progress)
+}
+
+/// Restore these listed entries (paths relative to `to`).
+pub fn restore_entries(
+    client: &mut Client,
+    tree: &[RemoteEntry],
+    to: &Path,
+    overwrite: bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<RestoreOutcome> {
+    let mut out = RestoreOutcome::default();
+    fs::create_dir_all(to)?;
+    for e in tree.iter().filter(|e| e.is_dir) {
+        safe_rel(&e.rel)?;
+        fs::create_dir_all(to.join(&e.rel))?;
+    }
+    for e in tree.iter().filter(|e| !e.is_dir) {
+        safe_rel(&e.rel)?;
+        let dst = to.join(&e.rel);
+        if fs::symlink_metadata(&dst).is_ok() && !overwrite {
+            out.skipped.push(e.rel.clone());
+            continue;
+        }
+        let part = dst.with_file_name(format!(
+            ".{}.sdrive-restore",
+            dst.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ));
+        let res = (|| -> Result<u64> {
+            if let Some(parent) = dst.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let file = fs::File::create(&part)?;
+            let mut w = Md4Writer::new(io::BufWriter::with_capacity(256 * 1024, file));
+            let got = client.download_to(&e.file_id, &mut w)?;
+            let (buf, hash) = w.finish();
+            let file = buf.into_inner().map_err(|e| e.into_error())?;
+            if !e.hash.is_empty() && !hash.eq_ignore_ascii_case(&e.hash) {
+                bail!("MD4 mismatch (got {hash}, server says {})", e.hash);
+            }
+            file.set_modified(UNIX_EPOCH + Duration::from_secs(e.mtime))?;
+            drop(file);
+            fs::rename(&part, &dst)?;
+            Ok(got.size)
+        })();
+        match res {
+            Ok(n) => {
+                out.bytes += n;
+                out.restored.push(e.rel.clone());
+                progress(&format!("restored {}  ({})", e.rel, crate::fmt::size(n)));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&part);
+                out.failed.push(format!("{}: {err:#}", e.rel));
+                progress(&format!("FAILED  {}: {err:#}", e.rel));
+                if client.reconnect().is_err() {
+                    bail!("lost the connection to the NAS: {err:#}");
+                }
+            }
+        }
+    }
+    Ok(out)
+}

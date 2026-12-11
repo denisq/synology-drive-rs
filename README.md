@@ -76,6 +76,8 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
   conflicts keep both copies, deletions go to `.trash` / the Drive recycle bin, `--watch`,
   `--dry-run`, mass-delete and empty-folder guards. Writes are confined to `--write-root`
   (default `home/sdrive-test`) and need `sdrive login`. Plus `put`, `mkdir`, `mv`, `rm`.
+- **Backup tasks** (`--backup`, optional `--schedule hourly|daily@HH:MM`): this Mac → NAS, nothing
+  ever deleted on the NAS; `sdrive restore` (and *Restore…* in the app) brings files back.
 - **Selective sync** per pair: `--exclude` folders or name patterns, `--max-size`, `--direction
   two-way|download-only|upload-only`, `--keep-on-nas`.
 - **Background service** (`service install LOCAL REMOTE`): a launchd agent that keeps a folder in

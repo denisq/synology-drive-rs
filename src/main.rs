@@ -184,6 +184,20 @@ enum Cmd {
         #[command(flatten)]
         filter: FilterArgs,
     },
+    /// Copy files back from the NAS into a backup's (or sync's) folder, or elsewhere with --to.
+    /// By default only files missing locally are restored; nothing is overwritten or deleted.
+    Restore {
+        /// The task's local folder (as given to `service install`).
+        local: std::path::PathBuf,
+        /// Only this file or folder, relative to the task (default: everything).
+        path: Option<String>,
+        /// Restore into this folder instead of the task's folder.
+        #[arg(long)]
+        to: Option<std::path::PathBuf>,
+        /// Replace local files that differ (default: keep them).
+        #[arg(long)]
+        overwrite: bool,
+    },
     /// Saved NAS connections (one login each; tasks pick one with --nas).
     Nas {
         #[command(subcommand)]
@@ -271,6 +285,14 @@ struct FilterArgs {
     /// Keep files on the NAS when they are deleted on this computer.
     #[arg(long)]
     keep_on_nas: bool,
+    /// A backup instead of a sync: this computer -> NAS only, nothing is ever deleted on the NAS,
+    /// and when both sides changed this computer's version wins (the NAS one stays in Drive's
+    /// version history). Restore with `sdrive restore`.
+    #[arg(long)]
+    backup: bool,
+    /// When to run: continuous (on every change), hourly, or daily@HH:MM (local time).
+    #[arg(long, value_name = "WHEN", value_parser = synology_drive_rs::sync::Schedule::parse)]
+    schedule: Option<synology_drive_rs::sync::Schedule>,
 }
 
 impl FilterArgs {
@@ -283,8 +305,12 @@ impl FilterArgs {
                 .filter(|e| !e.is_empty())
                 .collect(),
             max_size: self.max_size,
-            direction: self.direction,
-            keep_remote: self.keep_on_nas,
+            direction: if self.backup {
+                synology_drive_rs::sync::Direction::UploadOnly
+            } else {
+                self.direction
+            },
+            keep_remote: self.keep_on_nas || self.backup,
         }
     }
 }
@@ -437,9 +463,14 @@ fn connect(cli: &Cli) -> Result<Session> {
 }
 
 fn connect_as(cli: &Cli, auth: AuthSource) -> Result<Session> {
+    connect_nas(cli, auth, &cli.nas)
+}
+
+fn connect_nas(cli: &Cli, auth: AuthSource, nas: &str) -> Result<Session> {
     let timeout = Duration::from_secs(30);
-    let own = profile::Profile::load_named(&cli.nas)?;
-    let is_default = cli.nas == profile::DEFAULT;
+    let nas = if nas.is_empty() { profile::DEFAULT } else { nas };
+    let own = profile::Profile::load_named(nas)?;
+    let is_default = nas == profile::DEFAULT;
     if auth != AuthSource::Official {
         if let Some(p) = &own
             && let Some(token) = profile::load_token(&p.account())?
@@ -470,11 +501,11 @@ fn connect_as(cli: &Cli, auth: AuthSource) -> Result<Session> {
         if auth == AuthSource::Own || !is_default {
             bail!(
                 "no saved login for NAS connection {:?}; run `sdrive login{}`",
-                cli.nas,
+                nas,
                 if is_default {
                     String::new()
                 } else {
-                    format!(" --nas {} --host …", cli.nas)
+                    format!(" --nas {nas} --host …")
                 }
             );
         }
@@ -656,7 +687,11 @@ fn run(cli: &Cli) -> Result<i32> {
             remote,
             &SyncOpts {
                 dry_run: *dry_run,
-                conflict: *conflict,
+                conflict: if filter.backup {
+                    synology_drive_rs::sync::ConflictPolicy::Local
+                } else {
+                    *conflict
+                },
                 max_deletes: *max_deletes,
                 watch: *watch,
                 interval: *interval,
@@ -664,6 +699,7 @@ fn run(cli: &Cli) -> Result<i32> {
                 allow_any_dest: *allow_any_dest,
                 init_existing: *init_existing,
                 filter: filter.filter(),
+                schedule: filter.schedule.unwrap_or_default(),
             },
         ),
         Cmd::Service { cmd } => service_cmd(cli, cmd),
@@ -700,6 +736,12 @@ fn run(cli: &Cli) -> Result<i32> {
             }
             Ok(EXIT_OK)
         }
+        Cmd::Restore {
+            local,
+            path,
+            to,
+            overwrite,
+        } => restore_cmd(cli, local, path.as_deref(), to.as_deref(), *overwrite),
         Cmd::Recent { local, lines } => recent_cmd(cli, local.as_deref(), *lines),
         Cmd::Mkdir { path } => {
             let mut c = connect_for_writes(cli)?;
@@ -1597,6 +1639,8 @@ struct SyncOpts {
     allow_any_dest: bool,
     init_existing: bool,
     filter: synology_drive_rs::sync::Filter,
+    /// Scheduled runs (backups); continuous = on every change.
+    schedule: synology_drive_rs::sync::Schedule,
 }
 
 fn host_tag() -> String {
@@ -1623,6 +1667,75 @@ struct PassResult {
     noop: bool,
     deferred: bool,
     failed: usize,
+}
+
+fn restore_cmd(
+    cli: &Cli,
+    local: &std::path::Path,
+    path: Option<&str>,
+    to: Option<&std::path::Path>,
+    overwrite: bool,
+) -> Result<i32> {
+    use synology_drive_rs::service;
+    let local = absolute(local)?;
+    let spec = service::registry()?
+        .remove(&service::label_for(&local))
+        .with_context(|| format!("no task for {} (see `sdrive service list`)", local.display()))?;
+    let sub = path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty());
+    if let Some(p) = sub
+        && p.split('/').any(|c| c == ".." || c == "." || c.is_empty())
+    {
+        bail!("bad path {p:?}");
+    }
+    let remote = match sub {
+        Some(p) => format!("{}/{p}", spec.remote.trim_end_matches('/')),
+        None => spec.remote.clone(),
+    };
+    let mut s = connect_nas(cli, AuthSource::Own, &spec.nas)?;
+    let quiet = cli.json;
+    let mut say = |l: &str| {
+        if !quiet {
+            eprintln!("{l}");
+        }
+    };
+    let is_dir = s.client.stat(&remote)?.str_or("file_type", "") == "dir";
+    let (dest, out) = if is_dir {
+        let dest = match (to, sub) {
+            (Some(t), _) => absolute(t)?,
+            (None, Some(p)) => local.join(p),
+            (None, None) => local.clone(),
+        };
+        let out = mirror::restore(&mut s.client, &remote, &dest, overwrite, &mut say)?;
+        (dest, out)
+    } else {
+        // One file: list its folder and restore just that entry.
+        let (parent, name) = remote.rsplit_once('/').unwrap_or(("/mydrive", &remote));
+        let dest = match (to, sub) {
+            (Some(t), _) => absolute(t)?,
+            (None, Some(p)) => local.join(p.rsplit_once('/').map(|x| x.0).unwrap_or("")),
+            (None, None) => local.clone(),
+        };
+        let all = mirror::walk(&mut s.client, parent, 1_000_000, &mut Vec::new())?;
+        let e = all
+            .into_iter()
+            .find(|e| e.rel == name)
+            .context("file not found on the NAS")?;
+        let out = mirror::restore_entries(&mut s.client, std::slice::from_ref(&e), &dest, overwrite, &mut say)?;
+        (dest, out)
+    };
+    if cli.json {
+        print_json(&json!(out))?;
+    } else {
+        eprintln!(
+            "restored {} file(s) ({}) into {}; {} already there (kept), {} failed",
+            out.restored.len(),
+            fmt::size(out.bytes),
+            dest.display(),
+            out.skipped.len(),
+            out.failed.len()
+        );
+    }
+    Ok(if out.failed.is_empty() { EXIT_OK } else { EXIT_ERROR })
 }
 
 fn recent_cmd(cli: &Cli, local: Option<&std::path::Path>, n: usize) -> Result<i32> {
@@ -1941,6 +2054,9 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
         let r = ctx.pass(cli, o)?;
         return Ok(if r.failed == 0 { EXIT_OK } else { EXIT_ERROR });
     }
+    if o.schedule != synology_drive_rs::sync::Schedule::Continuous {
+        return scheduled(cli, local, remote, o);
+    }
     // Supervised loop for --watch and the background service: never exits on an error; it logs,
     // reconnects and backs off (up to 1 minute), so a sleeping NAS or a network change heals fast.
     use synology_drive_rs::watch;
@@ -2040,6 +2156,84 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
     }
 }
 
+/// `--watch` with an hourly/daily schedule (backups): one pass at each scheduled time, a missed
+/// run (Mac asleep or off) as soon as possible, and at once on `service sync` ("Back Up Now").
+/// Local file events are ignored; nothing is polled between runs.
+fn scheduled(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Result<i32> {
+    use synology_drive_rs::sync::local_utc_offset;
+    use synology_drive_rs::watch::{self, Wake};
+    let dest = absolute(local)?;
+    std::fs::create_dir_all(&dest).ok();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _keep_tx = tx.clone();
+    let _local_watch = watch::watch_local(&dest, tx).ok();
+    let now = || mirror::unix_secs(std::time::SystemTime::now());
+    // Read-only peek: opening the state DB creates it, which must wait for the first pass.
+    let meta = |k: &str| -> Option<u64> {
+        if !dest.join(mirror::STATE_DIR).join("state.sqlite").exists() {
+            return None;
+        }
+        StateDb::open(&dest).ok()?.meta(k).ok()??.parse().ok()
+    };
+    let set_meta = |k: &str, v: String| {
+        if dest.join(mirror::STATE_DIR).exists()
+            && let Ok(d) = StateDb::open(&dest)
+        {
+            let _ = d.set_meta(k, &v);
+        }
+    };
+    // Due now if the last successful run is older than the slot that followed it.
+    let mut next = match meta("last_check") {
+        Some(last) => o.schedule.next_after(last, local_utc_offset()).unwrap_or(0),
+        None => 0,
+    };
+    eprintln!(
+        "[{}] {} {} -> {} on schedule {}",
+        ts(),
+        if o.filter.direction == synology_drive_rs::sync::Direction::UploadOnly {
+            "backing up"
+        } else {
+            "syncing"
+        },
+        dest.display(),
+        shown(&drive_path(remote)),
+        o.schedule.arg()
+    );
+    let mut ctx: Option<SyncCtx> = None;
+    let mut backoff = Duration::from_secs(60);
+    loop {
+        if now() >= next {
+            let res = (|| -> Result<PassResult> {
+                if ctx.is_none() {
+                    ctx = Some(SyncCtx::prepare(cli, local, remote, o)?);
+                }
+                ctx.as_mut()
+                    .map_or_else(|| bail!("no sync context"), |c| c.pass(cli, o))
+            })();
+            match res {
+                Ok(r) if r.deferred => next = now() + 30, // files still being written: soon again
+                Ok(_) => {
+                    backoff = Duration::from_secs(60);
+                    next = o.schedule.next_after(now(), local_utc_offset()).unwrap_or(now() + 3600);
+                }
+                Err(e) => {
+                    eprintln!("[{}] error: {e:#}; retrying in {}s", ts(), backoff.as_secs());
+                    set_meta("last_error", format!("{} {e:#}", ts()));
+                    ctx = None;
+                    next = now() + backoff.as_secs();
+                    backoff = (backoff * 2).min(Duration::from_secs(900));
+                }
+            }
+            set_meta("next_run", next.to_string());
+        }
+        // Sleep in short steps so a run missed during sleep happens right after wake-up.
+        let wait = Duration::from_secs(next.saturating_sub(now()).clamp(1, 60));
+        if watch::wait(&rx, wait, Duration::from_millis(300)).contains(&Wake::Remote) {
+            next = now(); // "Back Up Now"
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // service (background sync)
 // ---------------------------------------------------------------------------------------------
@@ -2074,7 +2268,11 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
             // Validate everything the agent will need (login, write root, folders) with a dry run.
             let opts = SyncOpts {
                 dry_run: true,
-                conflict: *conflict,
+                conflict: if filter.backup {
+                    synology_drive_rs::sync::ConflictPolicy::Local
+                } else {
+                    *conflict
+                },
                 max_deletes: *max_deletes,
                 watch: false,
                 interval: *interval,
@@ -2082,6 +2280,7 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
                 allow_any_dest: *allow_any_dest,
                 init_existing: *init_existing,
                 filter: filter.filter(),
+                schedule: filter.schedule.unwrap_or_default(),
             };
             SyncCtx::prepare(cli, &local, &remote, &opts).context("the pair is not ready for a background sync")?;
             // On macOS the agent runs from an app wrapper so it can get the Local Network permission.
@@ -2114,6 +2313,11 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
                     String::new()
                 } else {
                     cli.nas.clone()
+                },
+                kind: if filter.backup { "backup".into() } else { String::new() },
+                schedule: match opts.schedule {
+                    synology_drive_rs::sync::Schedule::Continuous => String::new(),
+                    s => s.arg(),
                 },
             };
             let path = service::install(&spec)?;

@@ -208,7 +208,13 @@ impl Filter {
         match self.direction {
             Direction::TwoWay => {}
             Direction::DownloadOnly if to_server || matches!(a, A::Conflict { .. }) => return false,
-            Direction::UploadOnly if to_local || matches!(a, A::Conflict { .. }) => return false,
+            // A backup (upload only) still settles "both changed" when this computer wins: the
+            // NAS copy stays in Drive's version history.
+            Direction::UploadOnly
+                if to_local || matches!(a, A::Conflict { policy, .. } if *policy != ConflictPolicy::Local) =>
+            {
+                return false;
+            }
             _ => {}
         }
         !(self.keep_remote && matches!(a, A::RemoteRemove { .. }))
@@ -230,6 +236,87 @@ impl Filter {
             parts.push("local deletes kept on NAS".into());
         }
         parts.join("; ")
+    }
+}
+
+/// When a scheduled task (a backup) runs. Times are local wall-clock time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Schedule {
+    /// On every change (file-system events), like a sync.
+    #[default]
+    Continuous,
+    /// Every hour, on the hour.
+    Hourly,
+    /// Once a day at HH:MM.
+    Daily { hour: u8, minute: u8 },
+}
+
+impl Schedule {
+    pub fn parse(s: &str) -> std::result::Result<Self, String> {
+        let s = s.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "" | "continuous" | "live" => Ok(Schedule::Continuous),
+            "hourly" => Ok(Schedule::Hourly),
+            _ => {
+                let t = s
+                    .strip_prefix("daily@")
+                    .or_else(|| s.strip_prefix("daily "))
+                    .unwrap_or(&s);
+                let (h, m) = t
+                    .split_once(':')
+                    .ok_or_else(|| format!("bad schedule {s:?}: continuous, hourly or daily@HH:MM"))?;
+                let (hour, minute) = (h.parse::<u8>(), m.parse::<u8>());
+                match (hour, minute) {
+                    (Ok(hour), Ok(minute)) if hour < 24 && minute < 60 => Ok(Schedule::Daily { hour, minute }),
+                    _ => Err(format!("bad time in {s:?} (HH:MM, 24 h)")),
+                }
+            }
+        }
+    }
+
+    pub fn arg(&self) -> String {
+        match self {
+            Schedule::Continuous => "continuous".into(),
+            Schedule::Hourly => "hourly".into(),
+            Schedule::Daily { hour, minute } => format!("daily@{hour:02}:{minute:02}"),
+        }
+    }
+
+    /// Next run strictly after `now` (unix seconds), for a local time `offset` seconds east of UTC.
+    /// None for continuous.
+    pub fn next_after(&self, now: u64, offset: i64) -> Option<u64> {
+        let local = now as i64 + offset;
+        let next_local = match self {
+            Schedule::Continuous => return None,
+            Schedule::Hourly => (local.div_euclid(3600) + 1) * 3600,
+            Schedule::Daily { hour, minute } => {
+                let day = local.div_euclid(86_400) * 86_400;
+                let at = day + i64::from(*hour) * 3600 + i64::from(*minute) * 60;
+                if at > local { at } else { at + 86_400 }
+            }
+        };
+        u64::try_from(next_local - offset).ok()
+    }
+}
+
+/// This computer's UTC offset in seconds (from `date +%z`; 0 if unknown).
+pub fn local_utc_offset() -> i64 {
+    let out = std::process::Command::new("date").arg("+%z").output().ok();
+    let s = out
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    let (sign, digits) = match s.as_bytes().first() {
+        Some(b'-') => (-1, &s[1..]),
+        Some(b'+') => (1, &s[1..]),
+        _ => return 0,
+    };
+    let (h, m) = (
+        digits.get(..2).and_then(|x| x.parse::<i64>().ok()),
+        digits.get(2..4).and_then(|x| x.parse::<i64>().ok()),
+    );
+    match (h, m) {
+        (Some(h), Some(m)) => sign * (h * 3600 + m * 60),
+        _ => 0,
     }
 }
 
@@ -1046,6 +1133,59 @@ mod tests {
         };
         assert!(keep.allows(&up) && !keep.allows(&rm) && keep.allows(&trash));
         assert!(Filter::default().is_empty());
+    }
+
+    #[test]
+    fn schedules() {
+        assert_eq!(
+            Schedule::parse("daily@02:30"),
+            Ok(Schedule::Daily { hour: 2, minute: 30 })
+        );
+        assert_eq!(Schedule::parse("hourly"), Ok(Schedule::Hourly));
+        assert_eq!(Schedule::parse("continuous"), Ok(Schedule::Continuous));
+        assert!(Schedule::parse("daily@25:00").is_err() && Schedule::parse("weekly").is_err());
+        assert_eq!(Schedule::Daily { hour: 2, minute: 30 }.arg(), "daily@02:30");
+        // 2026-12-11 10:15 UTC = 1796984100; at UTC+1 it is 11:15 local.
+        let now = 1_796_984_100;
+        assert_eq!(Schedule::Hourly.next_after(now, 3600), Some(now + 45 * 60));
+        // daily@02:30 local (UTC+1) -> tomorrow 01:30 UTC
+        assert_eq!(
+            Schedule::Daily { hour: 2, minute: 30 }.next_after(now, 3600),
+            Some(1_797_039_000)
+        );
+        // daily@12:00 local -> today 11:00 UTC
+        assert_eq!(
+            Schedule::Daily { hour: 12, minute: 0 }.next_after(now, 3600),
+            Some(1_796_986_800)
+        );
+        assert_eq!(Schedule::Continuous.next_after(now, 0), None);
+    }
+
+    #[test]
+    fn backup_keeps_local_wins_conflicts() {
+        let e = RemoteEntry {
+            rel: "a".into(),
+            is_dir: false,
+            size: 1,
+            mtime: 1,
+            hash: String::new(),
+            file_id: "1".into(),
+            sync_id: 1,
+            max_id: 1,
+        };
+        let up = Filter {
+            direction: Direction::UploadOnly,
+            keep_remote: true,
+            ..Default::default()
+        };
+        assert!(up.allows(&SyncAction::Conflict {
+            entry: e.clone(),
+            policy: ConflictPolicy::Local
+        }));
+        assert!(!up.allows(&SyncAction::Conflict {
+            entry: e,
+            policy: ConflictPolicy::KeepBoth
+        }));
     }
 
     #[test]

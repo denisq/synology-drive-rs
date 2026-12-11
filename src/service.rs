@@ -50,6 +50,12 @@ pub struct ServiceSpec {
     /// NAS connection (`--nas`); empty: the default one.
     #[serde(default)]
     pub nas: String,
+    /// "backup" (`--backup`) or empty for a sync.
+    #[serde(default)]
+    pub kind: String,
+    /// `--schedule` (empty: continuous).
+    #[serde(default)]
+    pub schedule: String,
 }
 
 fn home() -> PathBuf {
@@ -121,6 +127,13 @@ pub fn args(spec: &ServiceSpec) -> Vec<String> {
     }
     if spec.keep_on_nas {
         a.push("--keep-on-nas".into());
+    }
+    if spec.kind == "backup" {
+        a.push("--backup".into());
+    }
+    if !spec.schedule.is_empty() {
+        a.push("--schedule".into());
+        a.push(spec.schedule.clone());
     }
     a
 }
@@ -584,6 +597,8 @@ mod tests {
             direction: "download-only".into(),
             keep_on_nas: false,
             nas: "office".into(),
+            kind: "backup".into(),
+            schedule: "daily@03:00".into(),
         }
     }
 
@@ -620,6 +635,7 @@ mod tests {
         assert!(joined.contains("--max-size 1073741824"));
         assert!(joined.contains("--direction download-only"));
         assert!(!joined.contains("--keep-on-nas"));
+        assert!(joined.ends_with("--backup --schedule daily@03:00"));
     }
 
     #[test]
