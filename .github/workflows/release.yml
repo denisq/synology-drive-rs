@@ -1,0 +1,85 @@
+name: release
+# Builds the downloadable binaries and attaches them to a GitHub release:
+#   sdrive-macos.tar.gz          sdrive + sdrive-ui, universal (Apple Silicon and Intel), with the
+#                                File Provider extension embedded (needs Xcode's swiftc: the
+#                                macOS runner has it)
+#   sdrive-linux-x86_64.tar.gz   the sdrive CLI
+# Runs when a release is published, or by hand for an existing tag.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to (re)build, e.g. v0.1.0
+        required: true
+permissions:
+  contents: write
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: build (both architectures)
+        run: |
+          for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --features ui --target "$t"
+          done
+      - name: universal binaries
+        run: |
+          d=dist/sdrive-macos
+          mkdir -p "$d"
+          for b in sdrive sdrive-ui; do
+            lipo -create -output "$d/$b" \
+              "target/aarch64-apple-darwin/release/$b" "target/x86_64-apple-darwin/release/$b"
+            codesign --force --sign - "$d/$b"
+          done
+          cp README.md LICENSE "$d/"
+          lipo -info "$d/sdrive" "$d/sdrive-ui"
+          "$d/sdrive" --version
+          tar -C dist -czf sdrive-macos.tar.gz sdrive-macos
+          shasum -a 256 sdrive-macos.tar.gz > sdrive-macos.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: sdrive-macos.tar.gz*
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: build
+        run: |
+          cargo build --release --locked
+          d=dist/sdrive-linux-x86_64
+          mkdir -p "$d"
+          cp target/release/sdrive README.md LICENSE "$d/"
+          "$d/sdrive" --version
+          tar -C dist -czf sdrive-linux-x86_64.tar.gz sdrive-linux-x86_64
+          sha256sum sdrive-linux-x86_64.tar.gz > sdrive-linux-x86_64.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: sdrive-linux-x86_64.tar.gz*
+  publish:
+    needs: [macos, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" assets/* install.sh --clobber

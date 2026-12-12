@@ -110,7 +110,25 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
 
 ## Install
 
-Needs [Rust](https://rustup.rs) (stable, edition 2024).
+**Download (macOS 15+, Apple Silicon or Intel):** one line in Terminal installs the latest
+[release](https://github.com/denisq/synology-drive-rs/releases/latest): `~/Applications/SDrive.app`
+(menu-bar app and background agent) and the `sdrive` command in `~/.local/bin`.
+
+```sh
+curl -fsSL https://github.com/denisq/synology-drive-rs/releases/latest/download/install.sh | sh
+```
+
+Then open SDrive, log in under **NAS connections** and add a task with **New Task**. The first
+time you add an on-demand folder, switch on "SDrive" in System Settings → General → Login Items &
+Extensions → File Providers. Run the same line again to update.
+
+The app is not notarized by Apple (no paid developer account), so it is installed with `curl`,
+which macOS does not quarantine. If you download `sdrive-macos.tar.gz` with a browser instead,
+clear the quarantine before running it: `xattr -dr com.apple.quarantine sdrive-macos`, then
+`./sdrive-macos/sdrive app install`. Linux: `sdrive-linux-x86_64.tar.gz` holds the CLI only
+(sync, backup and pull work; the desktop app and on-demand files are macOS only).
+
+**From source:** needs [Rust](https://rustup.rs) (stable, edition 2024).
 
 ```sh
 git clone https://github.com/denisq/synology-drive-rs && cd synology-drive-rs
