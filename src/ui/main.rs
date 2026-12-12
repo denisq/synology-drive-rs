@@ -4,6 +4,7 @@
 //! roots, own session only, dry-run validation, delete limits) apply to the app as well. The app
 //! itself only reads: the service registry, each pair's state database (read-only) and its log.
 
+mod finder;
 mod tray;
 
 use std::path::{Path, PathBuf};
@@ -216,6 +217,8 @@ struct OnDemandView {
     remote: String,
     nas: String,
     running: bool,
+    /// Where Finder may change things (empty: read-only).
+    write_roots: Vec<String>,
 }
 
 fn load_ondemand() -> Vec<OnDemandView> {
@@ -232,6 +235,12 @@ fn load_ondemand() -> Vec<OnDemandView> {
                 running: service::state(&label).running,
                 remote: v["remote"].as_str().unwrap_or("").to_owned(),
                 nas: v["nas"].as_str().unwrap_or("").to_owned(),
+                write_roots: v["write_roots"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r.as_str().map(str::to_owned))
+                    .collect(),
                 name,
             })
         })
@@ -912,6 +921,9 @@ struct App {
     /// Started with `--hidden` (at login): hide the window once eframe has shown it.
     hide_at_start: bool,
     logo: Option<egui::TextureHandle>,
+    /// Finder's Get Link / Browse Previous Versions windows.
+    link: Option<finder::LinkForm>,
+    versions: Option<finder::VersionsForm>,
 }
 
 impl App {
@@ -998,6 +1010,8 @@ impl App {
             quitting: false,
             shown: true,
             hide_at_start: false,
+            link: None,
+            versions: None,
             logo: eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon_256.png"))
                 .ok()
                 .map(|d| {
@@ -2396,6 +2410,7 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        self.take_finder_requests(ctx);
         let Some(t) = self.tray.as_mut() else { return };
         let snap = self.snap.lock().unwrap().clone();
         t.update(&snap);
@@ -2470,6 +2485,8 @@ impl eframe::App for App {
         self.remove_dialog(&ctx);
         self.restore_dialog(&ctx);
         self.login_dialog(&ctx);
+        self.link_dialog(&ctx);
+        self.versions_dialog(&ctx);
     }
 }
 

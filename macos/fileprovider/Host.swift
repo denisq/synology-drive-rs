@@ -1,6 +1,7 @@
 // sdrive-fp-host: registers sdrive's on-demand folders with macOS (runs inside sdrive.app).
 // usage: sdrive-fp-host add <id> <display name> <port> <token>
 //        sdrive-fp-host remove <id> | signal <id> | list
+//        sdrive-fp-host evict <id> <item id>   (remove the downloaded copy; a folder: everything in it)
 import FileProvider
 
 let args = CommandLine.arguments
@@ -32,6 +33,12 @@ case "signal":
     let d = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(args[2]), displayName: args[2])
     guard let m = NSFileProviderManager(for: d) else { fail("no such domain") }
     m.signalEnumerator(for: .workingSet) { done($0, "signal") }
+case "evict":
+    guard args.count == 4 else { fail("usage: sdrive-fp-host evict <id> <item id>") }
+    let d = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(args[2]), displayName: args[2])
+    guard let m = NSFileProviderManager(for: d) else { fail("no such domain") }
+    let item = args[3] == "root" ? NSFileProviderItemIdentifier.rootContainer : NSFileProviderItemIdentifier(args[3])
+    m.evictItem(identifier: item) { done($0, "evict") }
 case "list":
     NSFileProviderManager.getDomainsWithCompletionHandler { domains, e in
         for d in domains { print("\(d.identifier.rawValue)\t\(d.displayName)") }

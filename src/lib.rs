@@ -17,5 +17,6 @@ pub mod profile;
 pub mod quickconnect;
 pub mod recent;
 pub mod service;
+pub mod sharing;
 pub mod sync;
 pub mod watch;

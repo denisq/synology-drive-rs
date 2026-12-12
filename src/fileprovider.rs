@@ -18,7 +18,12 @@
 //! | `fetch`   | `item`, `size`, then the file's bytes                                        |
 //! | `anchor`  | `anchor`: the journal head of the shared folder                              |
 //! | `changes` | `updated`: items, `deleted`: ids, `anchor`, `expired` (too far behind)       |
+//! | `pin`     | `ids`, `offline`: keep downloaded (Make Available Offline) or online only      |
+//! | `materialized` | `ids`: what macOS has on disk now (for the "available offline" badge)    |
+//! | `ui`      | `kind` (`link`/`versions`), `id`: open that window in SDrive.app              |
 //!
+//! Anchors are `"<journal head>.<local seq>"`: the NAS journal plus this server's own changes
+//! (pins, downloads) that alter how items look in Finder.
 //! Items are identified by Drive `file_id`; the shared folder itself is `root`. Every id is
 //! checked to lie inside the shared folder before anything is returned.
 
@@ -49,6 +54,30 @@ pub struct Item {
     pub version: u64,
     /// Inside a write root: Finder may create, edit, rename and delete it.
     pub writable: bool,
+    /// NSFileProviderContentPolicy: 0 inherit, 1 download when opened, 3 keep downloaded.
+    pub policy: u8,
+    /// Kept downloaded (itself or a folder above it is available offline).
+    pub pinned: bool,
+    /// On this Mac now (as macOS last reported).
+    pub downloaded: bool,
+    /// Metadata version: changes when the look in Finder changes, not the content.
+    pub meta: String,
+}
+
+/// Local state of one on-demand folder: offline/online-only choices and what is on disk.
+#[derive(Debug, Default, Serialize, serde::Deserialize)]
+struct LocalState {
+    /// file id -> "offline" | "online" (explicit choices; children inherit).
+    #[serde(default)]
+    policies: HashMap<String, String>,
+    /// Ids macOS has materialized.
+    #[serde(default)]
+    materialized: std::collections::HashSet<String>,
+    /// Local change counter, and the counter value at which each id last changed.
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    touched: HashMap<String, u64>,
 }
 
 /// One shared NAS folder, as seen through the File Provider.
@@ -66,6 +95,9 @@ pub struct Share {
     view_root: String,
     /// Where writes are allowed (the same guard as the CLI's --write-root).
     write_roots: Vec<String>,
+    local: Mutex<LocalState>,
+    /// Where `local` is saved (none: kept in memory only).
+    state_path: Option<std::path::PathBuf>,
 }
 
 fn norm(p: &str) -> String {
@@ -102,7 +134,145 @@ impl Share {
                 .into_iter()
                 .map(|r| r.trim_end_matches('/').to_owned())
                 .collect(),
+            local: Mutex::new(LocalState::default()),
+            state_path: None,
         }
+    }
+
+    /// Keep offline/online-only choices in `path` (loaded now, saved on change).
+    pub fn with_state(mut self, path: std::path::PathBuf) -> Self {
+        if let Ok(t) = std::fs::read_to_string(&path)
+            && let Ok(st) = serde_json::from_str(&t)
+        {
+            self.local = Mutex::new(st);
+        }
+        self.state_path = Some(path);
+        self
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn save_local(&self, st: &LocalState) {
+        if let Some(p) = &self.state_path {
+            let tmp = p.with_extension("tmp");
+            if std::fs::write(&tmp, serde_json::to_vec(st).unwrap_or_default()).is_ok() {
+                let _ = std::fs::rename(&tmp, p);
+            }
+        }
+    }
+
+    /// Ids of the folders above `rel` (nearest first), the share root last.
+    fn ancestor_ids(&self, rel: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = rel;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            if let Ok(id) = self.parent_id(cur) {
+                out.push(id);
+            }
+            cur = parent;
+        }
+        out.push(ROOT.into());
+        out
+    }
+
+    /// Fill in policy, pinned, downloaded and meta of an item at `rel`.
+    fn decorate(&self, mut it: Item, rel: &str) -> Item {
+        let (explicit, any_offline, downloaded) = {
+            let st = self.local.lock().unwrap();
+            (
+                st.policies.get(&it.id).cloned(),
+                st.policies.values().any(|p| p == "offline"),
+                st.materialized.contains(&it.id),
+            )
+        };
+        let pinned = match &explicit {
+            Some(p) => p == "offline",
+            None if !any_offline || it.id == ROOT => false,
+            None => {
+                let ups = self.ancestor_ids(rel);
+                let st = self.local.lock().unwrap();
+                ups.iter()
+                    .find_map(|a| st.policies.get(a))
+                    .is_some_and(|p| p == "offline")
+            }
+        };
+        it.policy = match explicit.as_deref() {
+            Some("offline") => 3,
+            Some(_) => 1,
+            None if it.id == ROOT => 1,
+            None => 0,
+        };
+        it.pinned = pinned;
+        it.downloaded = downloaded;
+        it.meta = format!("{}.{}{}{}", it.version, it.policy, pinned as u8, downloaded as u8);
+        it
+    }
+
+    /// Make items available offline (kept downloaded) or online only. Returns the ids whose
+    /// look in Finder changed.
+    pub fn set_offline(&self, ids: &[String], offline: bool) -> Result<()> {
+        // Every id must be inside the share.
+        let items: Vec<Item> = ids.iter().map(|id| self.item(id)).collect::<Result<_>>()?;
+        let mut st = self.local.lock().unwrap();
+        st.seq += 1;
+        let seq = st.seq;
+        for it in &items {
+            if offline {
+                st.policies.insert(it.id.clone(), "offline".into());
+            } else {
+                st.policies.remove(&it.id);
+            }
+            st.touched.insert(it.id.clone(), seq);
+        }
+        drop(st);
+        if !offline {
+            // Still kept by a folder above? Then say "online only" explicitly here.
+            for it in &items {
+                let still = self.item(&it.id).map(|x| x.pinned).unwrap_or(false);
+                if still {
+                    self.local
+                        .lock()
+                        .unwrap()
+                        .policies
+                        .insert(it.id.clone(), "online".into());
+                }
+            }
+        }
+        let st = self.local.lock().unwrap();
+        self.save_local(&st);
+        Ok(())
+    }
+
+    /// macOS's materialized set changed: remember it; returns true when an item that is kept
+    /// offline changed state (its badge must be updated).
+    pub fn set_materialized(&self, ids: Vec<String>) -> bool {
+        let new: std::collections::HashSet<String> = ids.into_iter().collect();
+        let changed: Vec<String> = {
+            let st = self.local.lock().unwrap();
+            st.materialized.symmetric_difference(&new).cloned().collect()
+        };
+        // Only items kept offline carry a badge.
+        let badge: Vec<String> = if self.local.lock().unwrap().policies.values().any(|p| p == "offline") {
+            changed
+                .into_iter()
+                .filter(|id| self.item(id).map(|it| it.pinned).unwrap_or(false))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut st = self.local.lock().unwrap();
+        st.materialized = new;
+        if !badge.is_empty() {
+            st.seq += 1;
+            let seq = st.seq;
+            for id in &badge {
+                st.touched.insert(id.clone(), seq);
+            }
+        }
+        self.save_local(&st);
+        !badge.is_empty()
     }
 
     /// Drive path (`/mydrive/a/b.txt`) of a node path (`/a/b.txt`).
@@ -159,7 +329,7 @@ impl Share {
             .with_context(|| format!("{} is outside the shared folder", node.path))?;
         let writable = self.may_write(&self.drive_path(&node.path));
         if rel.is_empty() {
-            return Ok(Item {
+            let it = Item {
                 id: ROOT.into(),
                 parent: ROOT.into(),
                 name: self.name.clone(),
@@ -168,7 +338,12 @@ impl Share {
                 mtime: node.mtime,
                 version: node.max_id.max(node.sync_id),
                 writable,
-            });
+                policy: 0,
+                pinned: false,
+                downloaded: false,
+                meta: String::new(),
+            };
+            return Ok(self.decorate(it, &rel));
         }
         if node.is_dir() {
             self.ids.lock().unwrap().insert(rel.clone(), node.file_id.clone());
@@ -177,7 +352,7 @@ impl Share {
             Some(p) => p.to_owned(),
             None => self.parent_id(&rel)?,
         };
-        Ok(Item {
+        let it = Item {
             id: node.file_id.clone(),
             parent,
             name: node.name.clone(),
@@ -186,7 +361,12 @@ impl Share {
             mtime: node.mtime,
             version: node.sync_id,
             writable,
-        })
+            policy: 0,
+            pinned: false,
+            downloaded: false,
+            meta: String::new(),
+        };
+        Ok(self.decorate(it, &rel))
     }
 
     /// Current node of an id (root included).
@@ -351,39 +531,68 @@ impl Share {
             .collect()
     }
 
-    pub fn anchor(&self) -> Result<u64> {
-        self.with_client(|c| c.journal_head(&self.remote))
+    /// `"<journal head>.<local seq>"`.
+    pub fn anchor(&self) -> Result<String> {
+        let head = self.with_client(|c| c.journal_head(&self.remote))?;
+        Ok(format!("{head}.{}", self.local.lock().unwrap().seq))
     }
 
-    /// Items changed and ids deleted since `since`, and the new anchor.
-    pub fn changes(&self, since: u64) -> Result<(Vec<Item>, Vec<String>, u64, bool)> {
-        let head = self.anchor()?;
-        if since >= head {
-            return Ok((Vec::new(), Vec::new(), head, false));
-        }
-        let batch = self.with_client(|c| c.changes_since(&self.remote, since, head, 20_000))?;
-        if batch.truncated {
-            return Ok((Vec::new(), Vec::new(), head, true));
-        }
+    /// Items changed and ids deleted since `since` (an anchor), and the new anchor.
+    pub fn changes(&self, since: &str) -> Result<(Vec<Item>, Vec<String>, String, bool)> {
+        let (nas_since, local_since) = match since.split_once('.') {
+            Some((a, b)) => (a.parse().unwrap_or(0), b.parse().unwrap_or(0)),
+            None => (since.parse().unwrap_or(0), 0),
+        };
+        let head = self.with_client(|c| c.journal_head(&self.remote))?;
         let mut updated: Vec<Item> = Vec::new();
         let mut deleted: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        // Newest state wins: walk the events from the end.
-        for e in batch.events.iter().rev() {
-            if e.file_id.is_empty() || !seen.insert(e.file_id.clone()) {
-                continue;
+        let mut nas_until = head;
+        if nas_since < head {
+            let batch = self.with_client(|c| c.changes_since(&self.remote, nas_since, head, 20_000))?;
+            if batch.truncated {
+                let seq = self.local.lock().unwrap().seq;
+                return Ok((Vec::new(), Vec::new(), format!("{head}.{seq}"), true));
             }
-            if e.kind == "remove" {
-                deleted.push(e.file_id.clone());
-                continue;
+            // Newest state wins: walk the events from the end.
+            for e in batch.events.iter().rev() {
+                if e.file_id.is_empty() || !seen.insert(e.file_id.clone()) {
+                    continue;
+                }
+                if e.kind == "remove" {
+                    deleted.push(e.file_id.clone());
+                    continue;
+                }
+                // modify / move: read the current state (it may since have left the share).
+                match self.item(&e.file_id) {
+                    Ok(it) => updated.push(it),
+                    Err(_) => deleted.push(e.file_id.clone()),
+                }
             }
-            // modify / move: read the current state (it may since have left the share).
-            match self.item(&e.file_id) {
-                Ok(it) => updated.push(it),
-                Err(_) => deleted.push(e.file_id.clone()),
+            nas_until = batch.until.max(head);
+        }
+        // Local changes (offline/online-only, downloads of kept items).
+        let (seq, local_ids): (u64, Vec<String>) = {
+            let st = self.local.lock().unwrap();
+            // A counter from before a reset (state file lost): send everything we know.
+            let from = if local_since > st.seq { 0 } else { local_since };
+            (
+                st.seq,
+                st.touched
+                    .iter()
+                    .filter(|(_, s)| **s > from)
+                    .map(|(id, _)| id.clone())
+                    .collect(),
+            )
+        };
+        for id in local_ids {
+            if seen.insert(id.clone())
+                && let Ok(it) = self.item(&id)
+            {
+                updated.push(it);
             }
         }
-        Ok((updated, deleted, batch.until.max(head), false))
+        Ok((updated, deleted, format!("{nas_until}.{seq}"), false))
     }
 
     /// Stream a file's content to `out` (after a JSON header with its size).
@@ -458,9 +667,33 @@ fn handle(share: &Share, token: &str, mut s: TcpStream) -> Result<()> {
         "item" => share.item(&id).map(|it| json!({ "ok": true, "item": it })),
         "list" => share.list(&id).map(|items| json!({ "ok": true, "items": items })),
         "anchor" => share.anchor().map(|a| json!({ "ok": true, "anchor": a })),
-        "changes" => share.changes(req["since"].as_u64().unwrap_or(0)).map(
-            |(u, d, a, expired)| json!({ "ok": true, "updated": u, "deleted": d, "anchor": a, "expired": expired }),
-        ),
+        "changes" => {
+            let since = match &req["since"] {
+                Value::String(s) => s.clone(),
+                v => v.as_u64().unwrap_or(0).to_string(),
+            };
+            share.changes(&since).map(
+                |(u, d, a, expired)| json!({ "ok": true, "updated": u, "deleted": d, "anchor": a, "expired": expired }),
+            )
+        }
+        "pin" => {
+            let ids = str_list(&req["ids"]);
+            let offline = req["offline"].as_bool().unwrap_or(true);
+            share.set_offline(&ids, offline).map(|()| {
+                after_pin(share.name(), ids, offline);
+                json!({ "ok": true })
+            })
+        }
+        "materialized" => {
+            if share.set_materialized(str_list(&req["ids"])) {
+                signal(share.name());
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "ui" => share
+            .item(&id)
+            .and_then(|it| open_window(share.name(), req["kind"].as_str().unwrap_or("link"), &it))
+            .map(|()| json!({ "ok": true })),
         "create" => share
             .create(
                 &str_of("parent").unwrap_or_else(|| ROOT.into()),
@@ -496,6 +729,71 @@ fn handle(share: &Share, token: &str, mut s: TcpStream) -> Result<()> {
         Ok(v) => writeln!(s, "{v}")?,
         Err(e) => reply_err(&mut s, &e),
     }
+    Ok(())
+}
+
+fn str_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default()
+}
+
+/// Ask macOS to re-read the working set of this folder (on a thread: it can take a moment).
+fn signal(domain: &str) {
+    let domain = domain.to_owned();
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new(crate::service::fp_host_path())
+            .args(["signal", &domain])
+            .output();
+    });
+}
+
+/// After a pin change: refresh Finder; for online only, also remove the downloaded copies
+/// (once macOS has seen that they are no longer kept).
+fn after_pin(domain: &str, ids: Vec<String>, offline: bool) {
+    let domain = domain.to_owned();
+    std::thread::spawn(move || {
+        let host = crate::service::fp_host_path();
+        let _ = std::process::Command::new(&host).args(["signal", &domain]).output();
+        if offline {
+            return;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        for id in ids {
+            let _ = std::process::Command::new(&host).args(["evict", &domain, &id]).output();
+        }
+    });
+}
+
+/// Where Finder's Get Link / Browse Previous Versions leave requests for SDrive.app.
+pub fn ui_requests_dir() -> std::path::PathBuf {
+    crate::profile::config_dir().join("ui-requests")
+}
+
+/// Ask SDrive.app to show the link or versions window for `it` (it picks the request up when
+/// it opens or is reopened).
+fn open_window(domain: &str, kind: &str, it: &Item) -> Result<()> {
+    if !matches!(kind, "link" | "versions") {
+        bail!("unknown window {kind:?}");
+    }
+    let dir = ui_requests_dir();
+    std::fs::create_dir_all(&dir)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let f = dir.join(format!("{}-{}.json", now.as_millis(), std::process::id()));
+    std::fs::write(
+        &f,
+        serde_json::to_vec(&json!({
+            "task": domain, "kind": kind, "id": it.id, "name": it.name, "dir": it.dir,
+            "at": now.as_secs(),
+        }))?,
+    )?;
+    let app = crate::service::app_path();
+    std::process::Command::new("/usr/bin/open")
+        .arg(&app)
+        .status()
+        .context("cannot open SDrive.app")?;
     Ok(())
 }
 

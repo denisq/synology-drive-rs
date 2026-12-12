@@ -353,6 +353,42 @@ fn write_file_provider(app: &Path, build_number: u64) -> Result<bool> {
     <key>NSExtensionPrincipalClass</key><string>SdriveFileProvider</string>
     <key>NSExtensionFileProviderSupportsEnumeration</key><true/>
     <key>NSExtensionFileProviderDocumentGroup</key><string>{APP_GROUP}</string>
+    <key>NSExtensionFileProviderActions</key>
+    <array>
+      <dict>
+        <key>NSExtensionFileProviderActionIdentifier</key><string>{FP_BUNDLE_ID}.offline</string>
+        <key>NSExtensionFileProviderActionName</key><string>Make Available Offline</string>
+        <key>NSExtensionFileProviderActionActivationRule</key>
+        <string>SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.userInfo.pinned != 1 ).@count > 0</string>
+      </dict>
+      <dict>
+        <key>NSExtensionFileProviderActionIdentifier</key><string>{FP_BUNDLE_ID}.online</string>
+        <key>NSExtensionFileProviderActionName</key><string>Make Available Online Only</string>
+        <key>NSExtensionFileProviderActionActivationRule</key>
+        <string>fileproviderItems.@count > 0</string>
+      </dict>
+      <dict>
+        <key>NSExtensionFileProviderActionIdentifier</key><string>{FP_BUNDLE_ID}.link</string>
+        <key>NSExtensionFileProviderActionName</key><string>Get Link…</string>
+        <key>NSExtensionFileProviderActionActivationRule</key>
+        <string>fileproviderItems.@count == 1</string>
+      </dict>
+      <dict>
+        <key>NSExtensionFileProviderActionIdentifier</key><string>{FP_BUNDLE_ID}.versions</string>
+        <key>NSExtensionFileProviderActionName</key><string>Browse Previous Versions…</string>
+        <key>NSExtensionFileProviderActionActivationRule</key>
+        <string>SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.userInfo.dir == 0 ).@count == 1 AND fileproviderItems.@count == 1</string>
+      </dict>
+    </array>
+    <key>NSFileProviderDecorations</key>
+    <array>
+      <dict>
+        <key>Identifier</key><string>{FP_BUNDLE_ID}.offline</string>
+        <key>BadgeImageType</key><string>com.apple.icon-decoration.badge.checkmark</string>
+        <key>Category</key><string>Badge</string>
+        <key>Label</key><string>Available offline</string>
+      </dict>
+    </array>
   </dict>
 </dict>
 </plist>

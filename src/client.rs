@@ -28,6 +28,11 @@ pub const READ_ONLY_ACTIONS: &[&str] = &[
     "pull_event",
     "get_max_sync_id",
     "list_version",
+    "list_version_v2",
+    // Sharing state and the link base (Get Link reads these; changing sharing is a write).
+    "get_advance_sharing",
+    "get_base_url",
+    "list_settings",
     "get_quota",
     "list_node_locking",
     // Phase 2: reading file content. The reply streams the bytes; nothing changes on the NAS.
@@ -54,7 +59,17 @@ pub const RESUME_MIN: u64 = 4 << 20;
 
 /// Actions that change the NAS. Only sent through `Client::write`/`upload`, which require every
 /// path to be inside an explicitly allowed root (see `allow_writes_under`).
-pub const WRITE_ACTIONS: &[&str] = &["upload", "resume_upload", "rename", "remove"];
+pub const WRITE_ACTIONS: &[&str] = &[
+    "upload",
+    "resume_upload",
+    "rename",
+    "remove",
+    // Who can open a file's link, and password/expiry links (see `sharing`).
+    "update_sharing",
+    "create_advance_sharing",
+    "update_advance_sharing",
+    "delete_advance_sharing",
+];
 
 /// Allowed only on this CLI's own session, so it never competes with the official client's poller.
 pub const OWN_SESSION_ONLY: &[&str] = &["long_poll"];
@@ -185,6 +200,11 @@ impl Client {
     }
 
     /// The address currently used (LAN IP, DDNS name, …).
+    /// The host and QuickConnect ID this client was set up with (for link addresses).
+    pub fn hosts(&self) -> (String, Option<String>) {
+        (self.opts.host.clone(), self.opts.quickconnect.clone())
+    }
+
     pub fn route(&self) -> String {
         format!("{}:{}", self.opts.host, self.opts.port)
     }
@@ -294,7 +314,7 @@ impl Client {
         write_path_allowed(&self.write_roots, path)
     }
 
-    fn write(&mut self, action: &str, paths: &[&str], fields: PObject) -> Result<PObject> {
+    pub(crate) fn write(&mut self, action: &str, paths: &[&str], fields: PObject) -> Result<PObject> {
         if !WRITE_ACTIONS.contains(&action) {
             bail!("unknown write action {action}");
         }
@@ -927,6 +947,10 @@ pub struct Downloaded {
     pub hash: String,
     pub sync_id: u64,
     pub path: String,
+}
+
+pub(crate) fn downloaded_reply(r: &PObject) -> Result<Downloaded> {
+    downloaded(r)
 }
 
 fn downloaded(r: &PObject) -> Result<Downloaded> {

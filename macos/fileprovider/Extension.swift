@@ -147,7 +147,9 @@ func versionNumber(_ v: NSFileProviderItemVersion) -> Int {
 func ident(_ s: String) -> NSFileProviderItemIdentifier { s == "root" ? .rootContainer : NSFileProviderItemIdentifier(s) }
 func wire(_ i: NSFileProviderItemIdentifier) -> String { i == .rootContainer ? "root" : i.rawValue }
 
-final class Item: NSObject, NSFileProviderItem {
+let offlineDecoration = NSFileProviderItemDecorationIdentifier("io.github.denisq.sdrive.fp.offline")
+
+final class Item: NSObject, NSFileProviderItem, NSFileProviderItemDecorating {
     let d: [String: Any]
     init(_ d: [String: Any]) { self.d = d }
     var isDir: Bool { (d["dir"] as? Bool) ?? false }
@@ -162,7 +164,26 @@ final class Item: NSObject, NSFileProviderItem {
     var creationDate: Date? { contentModificationDate }
     var itemVersion: NSFileProviderItemVersion {
         let v = Data(String((d["version"] as? Int) ?? 0).utf8)
-        return NSFileProviderItemVersion(contentVersion: v, metadataVersion: v)
+        // The metadata version also changes when the item is made available offline or its
+        // download state changes (its badge), without touching the content version.
+        let m = (d["meta"] as? String).map { Data($0.utf8) } ?? v
+        return NSFileProviderItemVersion(contentVersion: v, metadataVersion: m)
+    }
+    var pinned: Bool { (d["pinned"] as? Bool) ?? false }
+    var onDisk: Bool { (d["downloaded"] as? Bool) ?? false }
+    /// Make Available Offline = keep downloaded; Online Only = download when opened.
+    var contentPolicy: NSFileProviderContentPolicy {
+        switch (d["policy"] as? Int) ?? 0 {
+        case 3: return .downloadEagerlyAndKeepDownloaded
+        case 1: return .downloadLazily
+        default: return .inherited
+        }
+    }
+    /// Read by the Finder action rules in Info.plist.
+    var userInfo: [AnyHashable: Any]? { ["pinned": pinned ? 1 : 0, "dir": isDir ? 1 : 0] }
+    /// The green check: kept offline and on this Mac.
+    var decorations: [NSFileProviderItemDecorationIdentifier]? {
+        pinned && (isDir || onDisk) ? [offlineDecoration] : []
     }
     var writable: Bool { (d["writable"] as? Bool) ?? false }
     var capabilities: NSFileProviderItemCapabilities {
@@ -175,8 +196,14 @@ final class Item: NSObject, NSFileProviderItem {
     }
 }
 
-func anchorData(_ n: Int) -> NSFileProviderSyncAnchor { NSFileProviderSyncAnchor(Data(String(n).utf8)) }
-func anchorValue(_ a: NSFileProviderSyncAnchor) -> Int { Int(String(decoding: a.rawValue, as: UTF8.self)) ?? 0 }
+// Anchors are opaque strings from the agent ("<journal head>.<local seq>").
+func anchorData(_ s: String) -> NSFileProviderSyncAnchor { NSFileProviderSyncAnchor(Data(s.utf8)) }
+func anchorValue(_ a: NSFileProviderSyncAnchor) -> String { String(decoding: a.rawValue, as: UTF8.self) }
+func anchorOf(_ v: Any?) -> String? {
+    if let s = v as? String { return s }
+    if let n = v as? Int { return String(n) }
+    return nil
+}
 
 final class Enumerator: NSObject, NSFileProviderEnumerator {
     let container: NSFileProviderItemIdentifier
@@ -215,7 +242,7 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
             if !updated.isEmpty { observer.didUpdate(updated) }
             let deleted = ((r["deleted"] as? [String]) ?? []).map(ident)
             if !deleted.isEmpty { observer.didDeleteItems(withIdentifiers: deleted) }
-            observer.finishEnumeratingChanges(upTo: anchorData((r["anchor"] as? Int) ?? anchorValue(anchor)), moreComing: false)
+            observer.finishEnumeratingChanges(upTo: anchorData(anchorOf(r["anchor"]) ?? anchorValue(anchor)), moreComing: false)
         } catch {
             observer.finishEnumeratingWithError(mapError(error, container))
         }
@@ -223,18 +250,92 @@ final class Enumerator: NSObject, NSFileProviderEnumerator {
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
         let r = try? agent.call(["op": "anchor"])
-        completionHandler((r?["anchor"] as? Int).map(anchorData))
+        completionHandler(anchorOf(r?["anchor"]).map(anchorData))
     }
 }
 
+/// Collects the materialized set (what macOS has on disk) page by page.
+final class MaterializedCollector: NSObject, NSFileProviderEnumerationObserver {
+    let enumerator: NSFileProviderEnumerator
+    let done: ([String]) -> Void
+    var ids: [String] = []
+    init(_ e: NSFileProviderEnumerator, done: @escaping ([String]) -> Void) { enumerator = e; self.done = done }
+    func start(_ page: NSFileProviderPage) { enumerator.enumerateItems(for: self, startingAt: page) }
+    func didEnumerate(_ updatedItems: [NSFileProviderItemProtocol]) {
+        ids.append(contentsOf: updatedItems.map { wire($0.itemIdentifier) })
+    }
+    func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
+        if let p = nextPage { start(p) } else { enumerator.invalidate(); done(ids) }
+    }
+    func finishEnumeratingWithError(_ error: Error) { enumerator.invalidate(); done(ids) }
+}
+
 @objc(SdriveFileProvider)
-final class SdriveFileProvider: NSObject, NSFileProviderReplicatedExtension {
+final class SdriveFileProvider: NSObject, NSFileProviderReplicatedExtension, NSFileProviderCustomAction {
     let agent: Agent
+    let domain: NSFileProviderDomain
+    var collecting = false
+    var collectAgain = false
+    var collector: MaterializedCollector?
 
     required init(domain: NSFileProviderDomain) {
         let info = domain.userInfo ?? [:]
         agent = Agent(port: UInt16(truncatingIfNeeded: (info["port"] as? Int) ?? 0), token: (info["token"] as? String) ?? "")
+        self.domain = domain
         super.init()
+    }
+
+    // Finder's context menu (actions declared in Info.plist).
+    func performAction(identifier actionIdentifier: NSFileProviderExtensionActionIdentifier,
+                       onItemsWithIdentifiers itemIdentifiers: [NSFileProviderItemIdentifier],
+                       completionHandler: @escaping (Error?) -> Void) -> Progress {
+        let p = Progress(totalUnitCount: 1)
+        let ids = itemIdentifiers.map(wire)
+        DispatchQueue.global().async {
+            do {
+                switch actionIdentifier.rawValue {
+                case "io.github.denisq.sdrive.fp.offline":
+                    _ = try self.agent.call(["op": "pin", "ids": ids, "offline": true])
+                case "io.github.denisq.sdrive.fp.online":
+                    _ = try self.agent.call(["op": "pin", "ids": ids, "offline": false])
+                case "io.github.denisq.sdrive.fp.link":
+                    _ = try self.agent.call(["op": "ui", "kind": "link", "id": ids.first ?? "root"])
+                case "io.github.denisq.sdrive.fp.versions":
+                    _ = try self.agent.call(["op": "ui", "kind": "versions", "id": ids.first ?? "root"])
+                default:
+                    throw NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError)
+                }
+                completionHandler(nil)
+            } catch {
+                completionHandler(mapError(error, itemIdentifiers.first ?? .rootContainer))
+            }
+            p.completedUnitCount = 1
+        }
+        return p
+    }
+
+    // What is on disk changed: tell the agent (for the "available offline" badge).
+    func materializedItemsDidChange(completionHandler: @escaping () -> Void) {
+        completionHandler()
+        DispatchQueue.main.async { self.collectMaterialized() }
+    }
+
+    func collectMaterialized() {
+        if collecting { collectAgain = true; return }
+        guard let m = NSFileProviderManager(for: domain) else { return }
+        collecting = true
+        let c = MaterializedCollector(m.enumeratorForMaterializedItems()) { ids in
+            DispatchQueue.global().async {
+                _ = try? self.agent.call(["op": "materialized", "ids": ids])
+                DispatchQueue.main.async {
+                    self.collecting = false
+                    self.collector = nil
+                    if self.collectAgain { self.collectAgain = false; self.collectMaterialized() }
+                }
+            }
+        }
+        collector = c
+        c.start(NSFileProviderPage(Data()))
     }
 
     func invalidate() {}

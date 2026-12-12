@@ -269,6 +269,51 @@ enum Cmd {
         #[arg(long, hide = true)]
         base_sync_id: Option<u64>,
     },
+    /// A file's link and who can open it. Options change it (only under --write-root)
+    Link {
+        /// NAS path (home/Documents/a.pdf) or id:<file_id>
+        path: String,
+        /// Who can open the link: private (only people it is shared with), internal (anyone
+        /// signed in to this NAS) or public (anyone with the link)
+        #[arg(long, value_name = "WHO")]
+        access: Option<String>,
+        /// What they may do: viewer, commenter or editor
+        #[arg(long, default_value = "viewer")]
+        role: String,
+        /// Create or change the protected link (a second link with a password and/or expiry)
+        #[arg(long)]
+        protect: bool,
+        /// Protected link: read its password from stdin
+        #[arg(long, requires = "protect")]
+        password_stdin: bool,
+        /// Protected link: remove its password
+        #[arg(long, requires = "protect", conflicts_with = "password_stdin")]
+        no_password: bool,
+        /// Protected link: valid until the end of this day (YYYY-MM-DD)
+        #[arg(long, requires = "protect", value_name = "DATE")]
+        expires: Option<String>,
+        /// Protected link: never expires
+        #[arg(long, requires = "protect", conflicts_with = "expires")]
+        no_expiry: bool,
+        /// Delete the protected link
+        #[arg(long, conflicts_with = "protect")]
+        unprotect: bool,
+    },
+    /// Previous versions of a file; save one (--get) or make it the current version (--restore)
+    Versions {
+        /// NAS path or id:<file_id>
+        path: String,
+        /// Save this version (a number from the list) to a local file
+        #[arg(long, value_name = "VERSION", conflicts_with = "restore")]
+        get: Option<u64>,
+        /// Where --get saves (default: ~/Downloads/<name> (<date>).<ext>); never overwrites
+        #[arg(long, requires = "get")]
+        to: Option<std::path::PathBuf>,
+        /// Upload this version as the newest one (only under --write-root; the current version
+        /// stays in the history)
+        #[arg(long, value_name = "VERSION")]
+        restore: Option<u64>,
+    },
     /// Check a mirror: recompute every local file's MD4 and compare with the server's file_hash.
     Verify {
         /// Local mirror folder created by `sdrive pull`.
@@ -857,6 +902,25 @@ fn run(cli: &Cli) -> Result<i32> {
             let r = c.remove(&p, sid, mid)?;
             say(cli, &format!("removed {} (to the Drive recycle bin)", shown(&p)), &r)
         }
+        Cmd::Link {
+            path,
+            access,
+            role,
+            protect,
+            password_stdin,
+            no_password,
+            expires,
+            no_expiry,
+            unprotect,
+        } => link_cmd(
+            cli,
+            path,
+            access.as_deref(),
+            role,
+            (*protect).then_some((*password_stdin, *no_password, expires.as_deref(), *no_expiry)),
+            *unprotect,
+        ),
+        Cmd::Versions { path, get, to, restore } => versions_cmd(cli, path, *get, to.as_deref(), *restore),
         Cmd::Raw {
             action,
             fields,
@@ -1846,6 +1910,7 @@ File Providers (the (i) button), switch on \"SDrive\".",
             if p.exists() {
                 std::fs::remove_file(p)?;
             }
+            let _ = std::fs::remove_file(ondemand_dir().join(format!("{name}.state")));
             eprintln!("removed the on-demand folder {name} from Finder (nothing changed on the NAS)");
             Ok(EXIT_OK)
         }
@@ -1877,7 +1942,8 @@ File Providers (the (i) button), switch on \"SDrive\".",
         OndemandCmd::Serve { name } => {
             let cfg = load(name)?;
             let client = connect_nas(cli, AuthSource::Own, &cfg.nas)?.client;
-            let share = fileprovider::Share::new(client, &cfg.remote, name, cfg.write_roots.clone());
+            let share = fileprovider::Share::new(client, &cfg.remote, name, cfg.write_roots.clone())
+                .with_state(ondemand_dir().join(format!("{name}.state")));
             // NAS changes -> ask macOS to re-read the changes (signal the working set).
             let notify = (|| -> Result<()> {
                 let mut c = connect_nas(cli, AuthSource::Own, &cfg.nas)?.client;
@@ -2732,6 +2798,242 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
             Ok(EXIT_OK)
         }
     }
+}
+
+/// `home/a.txt` or `id:123` -> what the client takes.
+fn any_path(p: &str) -> String {
+    if p.starts_with("id:") {
+        p.to_owned()
+    } else {
+        drive_path(p)
+    }
+}
+
+type ProtectOpts<'a> = (bool, bool, Option<&'a str>, bool);
+
+fn link_cmd(
+    cli: &Cli,
+    path: &str,
+    access: Option<&str>,
+    role: &str,
+    protect: Option<ProtectOpts<'_>>,
+    unprotect: bool,
+) -> Result<i32> {
+    use synology_drive_rs::sharing::{Audience, ROLES};
+    if !ROLES.contains(&role) {
+        bail!("--role must be viewer, commenter or editor");
+    }
+    let mut c = connect_for_writes(cli)?;
+    let mut info = c.file_info(&any_path(path))?;
+    if let Some(a) = access {
+        info = c.set_audience(&info, Audience::parse(a)?, role)?;
+    }
+    if unprotect {
+        c.delete_protected_link(&info)?;
+    }
+    if let Some((pw_stdin, no_pw, expires, no_expiry)) = protect {
+        let password = if pw_stdin {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            Some(line.trim_end_matches(['\n', '\r']).to_owned())
+        } else if no_pw {
+            Some(String::new())
+        } else {
+            None
+        };
+        let due = match (expires, no_expiry) {
+            (Some(d), _) => Some(synology_drive_rs::sharing::end_of_day(d)?),
+            (None, true) => Some(0),
+            _ => None,
+        };
+        c.set_protected_link(&info, role, password.as_deref(), due)?;
+        info = c.file_info(&format!("id:{}", info.file_id))?;
+    }
+    let base = c.link_base().unwrap_or_default();
+    let url = if base.is_empty() || info.permanent_link.is_empty() {
+        String::new()
+    } else {
+        format!("{base}/d/f/{}", info.permanent_link)
+    };
+    let protected = if info.adv_shared || protect.is_some() {
+        c.protected_link(&info)?.map(|mut l| {
+            if l.url.is_empty() && !base.is_empty() && !l.sharing_link.is_empty() {
+                l.url = format!("{base}/d/s/{}", l.sharing_link);
+            }
+            l
+        })
+    } else {
+        None
+    };
+    let writable = client::write_path_allowed(
+        &cli.write_roots.iter().map(|r| drive_path(r)).collect::<Vec<_>>(),
+        &info.path,
+    )
+    .is_ok();
+    let (aud, aud_role) = info.audience();
+    let people: Vec<_> = info
+        .shared_with
+        .iter()
+        .filter(|p| p.kind == "user" || p.kind == "group")
+        .collect();
+    if cli.json {
+        print_json(&serde_json::json!({
+            "file_id": info.file_id, "name": info.name, "path": info.path, "dir": info.dir,
+            "url": url, "access": aud.as_str(), "role": aud_role, "can_share": info.can_share,
+            "writable": writable, "protected": protected, "people": people, "owner": info.owner,
+        }))?;
+    } else {
+        println!("{}", if url.is_empty() { "(no link address)" } else { &url });
+        let who = match aud {
+            Audience::Private => "only people it is shared with".to_owned(),
+            Audience::Internal => format!("anyone signed in to this NAS, as {aud_role}"),
+            Audience::Public => format!("anyone with the link, as {aud_role}"),
+        };
+        println!("  who can open it: {who}");
+        for p in people {
+            println!(
+                "  shared with {} {} as {}{}",
+                p.kind,
+                p.name,
+                p.role,
+                if p.inherited { " (from a parent folder)" } else { "" }
+            );
+        }
+        if let Some(l) = &protected {
+            println!(
+                "  protected link: {}{}{}",
+                l.url,
+                if l.has_password { ", password" } else { "" },
+                if l.due_date > 0 {
+                    format!(", until {} UTC", fmt::utc(l.due_date))
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+/// `dir/name (when).ext`, not existing yet.
+fn version_file_name(dir: &std::path::Path, name: &str, when: u64) -> std::path::PathBuf {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_owned(), format!(".{e}")),
+        _ => (name.to_owned(), String::new()),
+    };
+    let off = synology_drive_rs::sync::local_utc_offset();
+    let stamp = fmt::utc((when as i64 + off).max(0) as u64).replace(':', ".");
+    let mut p = dir.join(format!("{stem} ({stamp}){ext}"));
+    let mut n = 2;
+    while p.exists() {
+        p = dir.join(format!("{stem} ({stamp}) {n}{ext}"));
+        n += 1;
+    }
+    p
+}
+
+fn versions_cmd(
+    cli: &Cli,
+    path: &str,
+    get: Option<u64>,
+    to: Option<&std::path::Path>,
+    restore: Option<u64>,
+) -> Result<i32> {
+    let mut c = connect_for_writes(cli)?;
+    let info = c.file_info(&any_path(path))?;
+    if info.dir {
+        bail!("{} is a folder: only files have versions", info.name);
+    }
+    let versions = c.versions(&format!("id:{}", info.file_id))?;
+    let pick = |v: u64| {
+        versions
+            .iter()
+            .find(|x| x.id == v)
+            .cloned()
+            .with_context(|| format!("{} has no version {v}", info.name))
+    };
+    if let Some(v) = get {
+        let ver = pick(v)?;
+        let dest = match to {
+            Some(p) => p.to_path_buf(),
+            None => {
+                let dl = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Downloads");
+                version_file_name(&dl, &info.name, ver.modified.max(ver.created))
+            }
+        };
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dest)
+            .with_context(|| format!("cannot create {}", dest.display()))?;
+        let d = c.download_version(&info.file_id, v, &mut f)?;
+        if d.received != d.size || d.received != ver.size {
+            drop(f);
+            let _ = std::fs::remove_file(&dest);
+            bail!("incomplete download ({} of {} bytes)", d.received, ver.size);
+        }
+        let _ = f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(ver.modified));
+        if cli.json {
+            print_json(&serde_json::json!({ "saved": dest, "version": v }))?;
+        } else {
+            eprintln!("saved version {v} of {} to {}", info.name, dest.display());
+        }
+        return Ok(EXIT_OK);
+    }
+    if let Some(v) = restore {
+        let ver = pick(v)?;
+        if versions.first().is_some_and(|x| x.id == v) {
+            bail!("version {v} is already the current one");
+        }
+        c.check_write_path(&info.path)?;
+        let tmp = std::env::temp_dir().join(format!("sdrive-version-{}-{v}", std::process::id()));
+        let res = (|| -> Result<()> {
+            let mut f = std::fs::File::create(&tmp)?;
+            let d = c.download_version(&info.file_id, v, &mut f)?;
+            if d.received != ver.size {
+                bail!("incomplete download ({} of {} bytes)", d.received, ver.size);
+            }
+            drop(f);
+            // Uploaded as a new version on top of the current one (base = current sync id).
+            c.upload(&info.path, &tmp, info.sync_id, "compare_mtime")?;
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&tmp);
+        res?;
+        if cli.json {
+            print_json(&serde_json::json!({ "restored": v, "path": info.path }))?;
+        } else {
+            eprintln!(
+                "restored version {v} of {}: it is now the current version",
+                shown(&info.path)
+            );
+        }
+        return Ok(EXIT_OK);
+    }
+    let writable = client::write_path_allowed(
+        &cli.write_roots.iter().map(|r| drive_path(r)).collect::<Vec<_>>(),
+        &info.path,
+    )
+    .is_ok();
+    if cli.json {
+        print_json(&serde_json::json!({
+            "file_id": info.file_id, "name": info.name, "path": info.path,
+            "writable": writable, "versions": versions,
+        }))?;
+    } else {
+        println!("{:>10}  {:<19}  {:>10}  editor", "version", "saved (UTC)", "size");
+        for (i, v) in versions.iter().enumerate() {
+            println!(
+                "{:>10}  {:<19}  {:>10}  {}{}",
+                v.id,
+                fmt::utc(v.created),
+                fmt::size(v.size),
+                v.editor,
+                if i == 0 { "  (current)" } else { "" }
+            );
+        }
+    }
+    Ok(EXIT_OK)
 }
 
 #[cfg(test)]
