@@ -89,7 +89,9 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
 - **On-demand files** (macOS 15+): `sdrive ondemand enable NAME REMOTE` (or New Task → On-demand)
   shows a NAS folder in Finder whose files download only when opened, like the official client's
   on-demand mode but without its Local Network problem; edits, new files, renames and deletes go
-  back to the NAS.
+  back to the NAS. Right-click in Finder: *Make Available Offline* / *Online Only* (green check
+  when kept on this Mac), *Get Link…* (copy the link, choose who can open it, a protected link
+  with password and expiry) and *Browse Previous Versions…* (open, save or restore one).
 - **Selective sync** per pair: `--exclude` folders or name patterns, `--max-size`, `--direction
   two-way|download-only|upload-only`, `--keep-on-nas`.
 - **Background service** (`service install LOCAL REMOTE`): a launchd agent that keeps a folder in

@@ -204,7 +204,12 @@ Allow-listed in `sdrive` (read-only) and confirmed live unless marked otherwise:
 | `resume_download` | `download` fields + `_resume_token` + `file.offset` | like `download`, from `file.offset` on; see Download, Resume |
 | `resume_get_status` | `_resume_token` | `file.offset`: bytes of a broken `resume_upload` the NAS kept |
 | `list_node_locking` | `view_id` | `items[]`, `total` |
-| `list_sync_to_device`, `list_v2`, `list_version`, `get_quota` | see prior art | allow-listed but **not yet exercised** |
+| `list_version` | `path: "id:<file_id>"` | `items[]`: `sync_id`, `file{hash,size}`, `mtime{mtime}`, `ctime`, `client_id` **[live]** |
+| `list_version_v2` | `path: "id:<file_id>"` | `items[]`: `version_id` (string, = that version's `sync_id`), `size`, `hash`, `created_time`, `modified_time`, `editor`, `editor_nickname`, `editor_uid` **[live]** |
+| `get_base_url` | `host` (the address the client uses), `https: true` | `base_url`: start of the NAS's links (its own portal address if set, else `https://<id>.quickconnect.to`); `0x7000 "missing host / https"`, `"host malformed"` **[live]** |
+| `get_advance_sharing` | `path: "id:…"`, `host`, `use_https` | `url`, `sharing_link`, `permanent_id`, `role`, `uid`, `protect_password`, `due_date`; `0xc010 "sharing link not created"` when none **[live]** |
+| `list_settings` | none | Drive sharing settings: `sharing_level`, `sharing_permission{public_sharing, internal_link_sharing, …}`, `sharing_link_options[]` **[live]** |
+| `list_sync_to_device`, `list_v2`, `get_quota` | see prior art | allow-listed but **not yet exercised** |
 
 A **node** (list entry) has **[live]**: `name`, `path`, `file_type` (`file`/`dir`), `file_size`,
 `file_hash` (32 hex: the **MD4** of the content, see below), `mtime` and `access_time` (Unix seconds), `sync_id`,
@@ -329,6 +334,25 @@ usual 8-byte header and a header `PObject` with `@proto.body-continue = 1`, then
   been modified"`. A missing path gives `0xa001 "No such entry"`.
 - The journal keeps only the **latest event per file**: after four uploads of one file, only the
   last `modify` remained; superseded events are dropped.
+
+### Links and versions [live, bin: `CloudStation::UpdateSharingPermissions`, `*AdvSharingRunner::makeRequest`, `RestoreDownloadRunner::makeRequest`]
+
+- **A file's link** is `<base_url>/d/f/<permanent_link>` (`get_base_url`, and `permanent_link`
+  from `get_file_info`). Who may open it is in `get_file_info`'s `shared_with[]`:
+  `{type: user|group|internal|public, role: viewer|commenter|editor|…, permission_id, nickname,
+  inherited}`. `internal` = anyone signed in to the NAS, `public` = anyone with the link.
+- **Changing it**: `update_sharing {path: "id:…", permissions: [ … ]}` with
+  `{action: "update", member: {type: "internal"}, role: "commenter"}` to add or change, and
+  `{action: "delete", permission_id: N, member: {type}, role}` to remove (without `member`:
+  `0x7000`). `0x7006 "public sharing is disabled"` when the account may not share publicly.
+- **Protected link** (password, expiry: Drive's "advanced sharing"):
+  `create_advance_sharing {path, host, use_https}`, then
+  `update_advance_sharing {path, host, use_https, sharing_link, role, protect_password,
+  due_date}` (fields next to `path`; a nested `link` map gives `0x7000 "Missing sharing_link"`),
+  `delete_advance_sharing {path, sharing_link}`. `due_date` is Unix seconds, 0 = never.
+- **An older version's content**: `download` with `target_sync_id: <version>` (and the usual
+  `path: "id:…"`, `sync_id: 0`, `file.offset`). Restoring a version = uploading that content
+  on top of the current version (Drive keeps the current one in the history).
 
 Not used yet: `refer: 1` (deduplication: "the server already has this content"), delta
 uploads (`is_delta`, rsync signatures via `synodrive::rsapi`), and

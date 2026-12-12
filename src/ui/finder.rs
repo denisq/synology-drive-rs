@@ -128,6 +128,7 @@ impl App {
             let idp = format!("id:{}", item.id);
             if req["kind"].as_str() == Some("versions") {
                 spawn_cli(item.cli(&["versions", &idp]), None, load.clone(), ctx.clone());
+                self.link = None;
                 self.versions = Some(VersionsForm {
                     item,
                     load,
@@ -138,6 +139,7 @@ impl App {
                 });
             } else {
                 spawn_cli(item.cli(&["link", &idp]), None, load.clone(), ctx.clone());
+                self.versions = None;
                 self.link = Some(LinkForm {
                     item,
                     load,
