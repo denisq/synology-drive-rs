@@ -377,7 +377,7 @@ fn write_file_provider(app: &Path, build_number: u64) -> Result<bool> {
         <key>NSExtensionFileProviderActionIdentifier</key><string>{FP_BUNDLE_ID}.versions</string>
         <key>NSExtensionFileProviderActionName</key><string>Browse Previous Versions…</string>
         <key>NSExtensionFileProviderActionActivationRule</key>
-        <string>SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.userInfo.dir == 0 ).@count == 1 AND fileproviderItems.@count == 1</string>
+        <string>fileproviderItems.@count == 1 AND SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.userInfo.dir == 1 ).@count == 0</string>
       </dict>
     </array>
     <key>NSFileProviderDecorations</key>

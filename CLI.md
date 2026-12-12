@@ -89,6 +89,7 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 
 | command | status | description |
 |---|---|---|
+| `sdrive import [--dry-run] [--task N]` | **now** | Set up the official client's tasks in SDrive, read from a copy of its settings (the official client is not changed). On-demand tasks become SDrive on-demand folders: same NAS folder, writable unless the official task is read-only. They appear as `~/Library/CloudStorage/SDrive-NAME`, because macOS gives each app its own folder there. Folder syncs are printed as the `sdrive service install …` command to run after you remove the task from the official client (keep the files); SDrive then adopts the folder with its skip rules (folders, extensions) and the keep-on-NAS setting. |
 | `sdrive status` | now | For each official sync task: server journal head, daemon cursor, File Provider cursor, list of server changes not yet pulled, staged local content, and log facts (stale tray counter, broken File Provider channel). Exit 2 if anything is pending. |
 | `sdrive status --own` | P2/P3 | The same for `sdrive`'s own sync pairs, plus local changes not yet uploaded. |
 

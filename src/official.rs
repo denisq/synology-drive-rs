@@ -116,7 +116,7 @@ impl Snapshot {
         let mut st = db.prepare(
             "SELECT id, conn_id, share_name, remote_path, view_id, node_id, status, error, sync_folder,
                     is_mac_on_demand_sync_enable, custom_session_name, file_id, is_read_only, sync_direction,
-                    conflict_policy
+                    conflict_policy, ignore_local_remove
              FROM session_table ORDER BY id",
         )?;
         let rows = st.query_map([], |r| {
@@ -136,6 +136,7 @@ impl Snapshot {
                 read_only: r.get::<_, i64>(12)? != 0,
                 sync_direction: r.get(13)?,
                 conflict_policy: r.get(14)?,
+                keep_on_nas: r.get::<_, i64>(15).unwrap_or(0) != 0,
                 local: LocalCursor::default(),
             })
         })?;
@@ -144,6 +145,16 @@ impl Snapshot {
             s.local = self.local_cursor(s.id)?;
         }
         Ok(out)
+    }
+
+    /// The task's skip rules (read straight from its small text file; nothing is written).
+    pub fn filter(&self, session_id: i64) -> OfficialFilter {
+        let p = self
+            .src
+            .join(format!("data/session/{session_id}/conf/blacklist.filter"));
+        fs::read_to_string(p)
+            .map(|t| OfficialFilter::parse(&t))
+            .unwrap_or_default()
     }
 
     fn local_cursor(&self, session_id: i64) -> Result<LocalCursor> {
@@ -291,7 +302,70 @@ pub struct OfficialSession {
     pub read_only: bool,
     pub sync_direction: i64,
     pub conflict_policy: String,
+    /// "Don't remove files on the NAS when they are deleted on this computer".
+    pub keep_on_nas: bool,
     pub local: LocalCursor,
+}
+
+impl OfficialSession {
+    /// The task's NAS folder as a protocol path (`/mydrive/...`, `/team-folders/<name>/...`).
+    pub fn remote(&self) -> String {
+        if self.share_name.eq_ignore_ascii_case("home") {
+            format!("/mydrive{}", self.remote_path)
+        } else {
+            format!("/team-folders/{}{}", self.share_name, self.remote_path)
+        }
+    }
+}
+
+/// What a task leaves alone (`data/session/N/conf/blacklist.filter`).
+#[derive(Debug, Default, Serialize, PartialEq)]
+pub struct OfficialFilter {
+    /// Folders from the task root, e.g. `/Backup`.
+    pub folders: Vec<String>,
+    /// File extensions without the dot.
+    pub extensions: Vec<String>,
+    /// File or folder names at any depth.
+    pub names: Vec<String>,
+    /// The size limit as written in the file (0 = none; the unit is not documented).
+    pub max_size: u64,
+}
+
+impl OfficialFilter {
+    /// Parse the INI-like filter file: `key = "a", "b"` or `key = 0`.
+    pub fn parse(text: &str) -> Self {
+        let mut f = Self::default();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let items: Vec<String> = value
+                .split(',')
+                .map(|v| v.trim().trim_matches('"').to_owned())
+                .filter(|v| !v.is_empty())
+                .collect();
+            match key.trim() {
+                "black_dir_prefix" => f.folders.extend(items),
+                "black_ext" => f.extensions.extend(items),
+                "black_name" | "black_dir_name" | "black_file_name" => f.names.extend(items),
+                "max_size" => f.max_size = items.first().and_then(|v| v.parse().ok()).unwrap_or(0),
+                _ => {}
+            }
+        }
+        f
+    }
+
+    /// The same rules as `sdrive` --exclude values.
+    pub fn excludes(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.folders.clone();
+        out.extend(
+            self.extensions
+                .iter()
+                .map(|e| format!("*.{}", e.trim_start_matches('.'))),
+        );
+        out.extend(self.names.iter().cloned());
+        out
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -418,5 +492,15 @@ mod tests {
             Some("2026-12-01T23:37:49")
         );
         assert_eq!(timestamp("garbage"), None);
+    }
+
+    #[test]
+    fn filter_file() {
+        let f = OfficialFilter::parse(
+            "[Version]\nmajor = 1\n\n[Common]\nblack_dir_prefix = \"/Old stuff\", \"/Backup\"\nmax_length = 0\n\n[File]\nblack_ext = \"tmp\"\nmax_size = 0\n",
+        );
+        assert_eq!(f.folders, ["/Old stuff", "/Backup"]);
+        assert_eq!(f.excludes(), ["/Old stuff", "/Backup", "*.tmp"]);
+        assert_eq!(f.max_size, 0);
     }
 }

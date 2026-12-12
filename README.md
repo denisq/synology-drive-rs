@@ -143,6 +143,7 @@ Try it safely, from least to most invasive:
 ```sh
 sdrive status                                   # official client vs. server (read-only)
 sdrive login                                    # your own session (token in the Keychain)
+sdrive import --dry-run                         # what of the official client's tasks SDrive would set up
 sdrive info && sdrive ls -l home                # read-only browsing
 sdrive pull home/SomeSmallFolder ~/SynologyDriveTest/test --dry-run
 sdrive sync ~/SynologyDriveTest/sync home/sdrive-test --dry-run   # writes only in home/sdrive-test

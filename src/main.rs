@@ -113,6 +113,19 @@ enum Cmd {
         #[arg(long, default_value_t = 10)]
         interval: u64,
     },
+    /// Set up the official Synology Drive Client's tasks in SDrive: same NAS folder, mode,
+    /// skip rules and read-only setting (read from a copy of its settings; nothing of the
+    /// official client is changed). On-demand tasks are created; folder syncs are printed as the
+    /// command to run once the task is removed from the official client (two apps must never
+    /// sync the same folder).
+    Import {
+        /// Show what would be set up and stop.
+        #[arg(long)]
+        dry_run: bool,
+        /// Only the official task with this number (as listed by --dry-run).
+        #[arg(long)]
+        task: Option<i64>,
+    },
     /// What the official client really has left to do (server journal vs. its local databases).
     Status {
         /// How many pending changes to list.
@@ -720,6 +733,7 @@ fn run(cli: &Cli) -> Result<i32> {
             interval,
         } => changes(cli, since, path, *max, *follow, *interval),
         Cmd::Status { show } => status(cli, *show),
+        Cmd::Import { dry_run, task } => import_official(cli, *dry_run, *task),
         Cmd::Pull {
             remote,
             local,
@@ -1243,11 +1257,7 @@ fn status(cli: &Cli, show: usize) -> Result<i32> {
     let mut reports = Vec::new();
     let mut all_in_sync = true;
     for sess in &sessions {
-        let base = if sess.share_name == "home" {
-            format!("/mydrive{}", sess.remote_path)
-        } else {
-            format!("/team-folders/{}{}", sess.share_name, sess.remote_path)
-        };
+        let base = sess.remote();
         let head = s.client.journal_head(&base)?;
         let daemon = sess.local.daemon_sync_id.unwrap_or(0);
         let mut pending = s.client.changes_since(&base, daemon, head, 100_000)?;
@@ -1425,16 +1435,180 @@ struct PullOpts {
     from_cursor: Option<u64>,
 }
 
+/// Quote an argument for a shell command line shown to people.
+fn sh_quote(a: &str) -> String {
+    if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c)) {
+        a.to_owned()
+    } else {
+        format!("'{}'", a.replace('\'', "'\\''"))
+    }
+}
+
+/// An official task name as an SDrive on-demand name (letters, digits, - and _).
+fn import_name(name: &str, fallback: &str) -> String {
+    let n: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let n = n.trim_matches('-').to_owned();
+    if n.is_empty() { fallback.to_owned() } else { n }
+}
+
+fn import_official(cli: &Cli, dry_run: bool, only: Option<i64>) -> Result<i32> {
+    let snap = official::Snapshot::take()?;
+    let sessions: Vec<_> = snap
+        .sessions()?
+        .into_iter()
+        .filter(|s| only.is_none_or(|id| s.id == id))
+        .collect();
+    if sessions.is_empty() {
+        bail!(
+            "the official client has no tasks{}",
+            only.map(|i| format!(" numbered {i}")).unwrap_or_default()
+        );
+    }
+    let exe = std::env::current_exe()?;
+    let mut global: Vec<String> = Vec::new();
+    if cli.nas != profile::DEFAULT {
+        global.extend(["--nas".into(), cli.nas.clone()]);
+    }
+    let mut failed = 0;
+    for s in &sessions {
+        let remote = s.remote();
+        let filter = snap.filter(s.id);
+        let excludes = filter.excludes();
+        let title = if s.name.is_empty() {
+            shown(&remote)
+        } else {
+            s.name.clone()
+        };
+        println!(
+            "Official task {}: \"{title}\"  {}  ->  {}",
+            s.id,
+            shown(&remote),
+            s.sync_folder
+        );
+        println!(
+            "  {}{}{}",
+            if s.file_provider {
+                "on-demand files"
+            } else {
+                "folder sync"
+            },
+            if s.read_only { ", read-only" } else { "" },
+            if excludes.is_empty() {
+                String::new()
+            } else {
+                format!(", skips {}", excludes.join(", "))
+            }
+        );
+        if filter.max_size > 0 {
+            println!(
+                "  note: it also skips files over a size limit ({}); set --max-size yourself",
+                filter.max_size
+            );
+        }
+        let mut args = global.clone();
+        if s.file_provider {
+            let name = import_name(&s.name, &format!("task{}", s.id));
+            if ondemand_dir().join(format!("{name}.json")).exists() {
+                println!("  already in SDrive as on-demand folder {name:?}: skipped\n");
+                continue;
+            }
+            if !s.read_only {
+                args.extend(["--write-root".into(), remote.clone()]);
+            }
+            args.extend(["ondemand".into(), "enable".into(), name.clone(), remote.clone()]);
+            let line = format!(
+                "sdrive {}",
+                args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ")
+            );
+            println!("  SDrive: {line}");
+            println!(
+                "  Finder: ~/Library/CloudStorage/SDrive-{name} (macOS gives each app its own folder there; the\n  \
+official one stays as it is, so turn off its on-demand task once you are happy with SDrive's)."
+            );
+            if !excludes.is_empty() {
+                println!(
+                    "  note: on-demand folders show everything (nothing is downloaded until opened), so the skip rules do not apply"
+                );
+            }
+            if !s.read_only {
+                println!(
+                    "  note: SDrive may change anything in {} from Finder, like the official client",
+                    shown(&remote)
+                );
+            }
+            if !dry_run {
+                let st = std::process::Command::new(&exe).args(&args).status()?;
+                if !st.success() {
+                    failed += 1;
+                }
+            }
+        } else {
+            if s.sync_direction != 0 {
+                println!(
+                    "  its sync direction (code {}) is not two-way and is not mapped yet: create it yourself with\n  \
+`sdrive service install LOCAL REMOTE --direction download-only|upload-only`\n",
+                    s.sync_direction
+                );
+                continue;
+            }
+            args.extend([
+                "service".into(),
+                "install".into(),
+                s.sync_folder.trim_end_matches('/').to_owned(),
+                remote.clone(),
+                "--allow-any-dest".into(),
+                "--init-existing".into(),
+            ]);
+            for e in &excludes {
+                args.extend(["--exclude".into(), e.clone()]);
+            }
+            if s.keep_on_nas {
+                args.push("--keep-on-nas".into());
+            }
+            if s.read_only {
+                args.extend(["--direction".into(), "download-only".into()]);
+            }
+            let line = format!(
+                "sdrive {}",
+                args.iter().map(|a| sh_quote(a)).collect::<Vec<_>>().join(" ")
+            );
+            println!(
+                "  Not created now: the official client still syncs this folder, and two apps syncing one\n  \
+folder fight over every change. In Synology Drive Client, remove this task (keep the files), then run:\n    {line}\n  \
+SDrive then adopts the folder as it is (the first pass merges and never deletes)."
+            );
+        }
+        println!();
+    }
+    if dry_run {
+        println!("Nothing was changed (--dry-run).");
+    }
+    Ok(if failed == 0 { EXIT_OK } else { EXIT_ERROR })
+}
+
 fn home_dir() -> std::path::PathBuf {
     std::env::var_os("HOME").map(Into::into).unwrap_or_default()
 }
 
 fn dest_policy(allow_any: bool) -> DestPolicy {
     let home = home_dir();
-    let mut forbidden = vec![home.join("SynologyDrive"), home.join("Library/CloudStorage")];
-    if let Ok(snap) = official::Snapshot::take()
-        && let Ok(sessions) = snap.sessions()
-    {
+    // macOS manages ~/Library/CloudStorage. The official client's sync folders are off limits
+    // while it still has them; ~/SynologyDrive (its default) also when its settings can't be read.
+    let mut forbidden = vec![home.join("Library/CloudStorage")];
+    let sessions = official::Snapshot::take().and_then(|snap| snap.sessions());
+    if sessions.is_err() && official::data_dir().exists() {
+        forbidden.push(home.join("SynologyDrive"));
+    }
+    if let Ok(sessions) = sessions {
         forbidden.extend(
             sessions
                 .into_iter()

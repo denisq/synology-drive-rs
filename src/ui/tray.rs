@@ -344,6 +344,8 @@ impl Tray {
             use tray_icon::menu::ContextMenu;
             menu.ns_menu() as usize
         };
+        #[cfg(target_os = "macos")]
+        style_dots(&menu);
         self.icon.set_menu(Some(Box::new(menu)));
         // SDRIVE_DEBUG_MENU_POPUP=1: open the menu once for 4 s (to screenshot it), then close it.
         #[cfg(target_os = "macos")]
@@ -372,6 +374,80 @@ impl Tray {
         }
         out
     }
+}
+
+/// The status emoji (🟢 🟡 🔴 ⚪️) are as big as a letter and very saturated. On macOS, swap each
+/// for a small "●" in the system's own green/yellow/red, the way other menu-bar apps show state.
+/// The rest of the title keeps the menu font and the menu's own colours (also when highlighted
+/// or disabled), since only the dot gets a colour.
+#[cfg(target_os = "macos")]
+fn style_dots(menu: &Menu) {
+    use objc2::rc::{Allocated, Retained};
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::{NSDictionary, NSString};
+    use tray_icon::menu::ContextMenu;
+
+    let ptr = menu.ns_menu() as *const objc2_app_kit::NSMenu;
+    let Some(ns) = (unsafe { ptr.as_ref() }) else { return };
+    for i in 0..ns.numberOfItems() {
+        let Some(item) = ns.itemAtIndex(i) else { continue };
+        let title = item.title().to_string();
+        let Some((color, rest)) = split_dot(&title) else {
+            continue;
+        };
+        unsafe {
+            let color: Retained<AnyObject> = match color {
+                DotColor::Green => msg_send![class!(NSColor), systemGreenColor],
+                DotColor::Yellow => msg_send![class!(NSColor), systemOrangeColor],
+                DotColor::Red => msg_send![class!(NSColor), systemRedColor],
+                DotColor::Grey => msg_send![class!(NSColor), tertiaryLabelColor],
+            };
+            let menu_font: Retained<AnyObject> = msg_send![class!(NSFont), menuFontOfSize: 0.0f64];
+            let size: f64 = msg_send![&*menu_font, pointSize];
+            let dot_font: Retained<AnyObject> = msg_send![class!(NSFont), systemFontOfSize: size * 0.85];
+            // Lift the smaller dot to the middle of the text's x-height.
+            let lift: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithDouble: size * 0.06];
+            let k_color = NSString::from_str("NSColor");
+            let k_font = NSString::from_str("NSFont");
+            let k_base = NSString::from_str("NSBaselineOffset");
+            let dot_attrs = NSDictionary::<NSString, AnyObject>::from_slices(
+                &[&*k_color, &*k_font, &*k_base],
+                &[&*color, &*dot_font, &*lift],
+            );
+            let text_attrs = NSDictionary::<NSString, AnyObject>::from_slices(&[&*k_font], &[&*menu_font]);
+            let out: Retained<AnyObject> = msg_send![class!(NSMutableAttributedString), new];
+            for (text, attrs) in [("●", &dot_attrs), (&*format!("  {rest}"), &text_attrs)] {
+                let a: Allocated<AnyObject> = msg_send![class!(NSAttributedString), alloc];
+                let part: Retained<AnyObject> =
+                    msg_send![a, initWithString: &*NSString::from_str(text), attributes: &**attrs];
+                let _: () = msg_send![&*out, appendAttributedString: &*part];
+            }
+            let _: () = msg_send![&*item, setAttributedTitle: &*out];
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DotColor {
+    Green,
+    Yellow,
+    Red,
+    Grey,
+}
+
+/// `"🟢  Home"` -> (Green, "Home").
+fn split_dot(title: &str) -> Option<(DotColor, &str)> {
+    let table = [
+        ("🟢", DotColor::Green),
+        ("🟡", DotColor::Yellow),
+        ("🔴", DotColor::Red),
+        ("⚪️", DotColor::Grey),
+        ("⚪", DotColor::Grey),
+    ];
+    table
+        .iter()
+        .find_map(|(e, c)| title.strip_prefix(e).map(|rest| (*c, rest.trim_start())))
 }
 
 /// SDRIVE_DEBUG_MENU=1: print each native menu item and its image (macOS).
