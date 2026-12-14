@@ -194,6 +194,8 @@ struct TaskView {
     last_sync: Option<u64>,
     last_result: String,
     last_error: String,
+    /// Unix time of the first failure in the current run of failures (empty once a pass works).
+    error_since: Option<u64>,
     files: u64,
     /// Scheduled tasks (backups): next run, unix time.
     next_run: Option<u64>,
@@ -249,13 +251,13 @@ fn load_ondemand() -> Vec<OnDemandView> {
     out
 }
 
-type StateRow = (Option<u64>, Option<u64>, String, String, u64, Option<u64>);
+type StateRow = (Option<u64>, Option<u64>, String, String, u64, Option<u64>, Option<u64>);
 
 /// Read a pair's state database without writing to it.
 fn read_state(local: &Path) -> StateRow {
     let db = local.join(".sdrive/state.sqlite");
     let Ok(c) = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return (None, None, String::new(), String::new(), 0, None);
+        return (None, None, String::new(), String::new(), 0, None, None);
     };
     let meta = |k: &str| -> String {
         c.query_row("SELECT value FROM meta WHERE key = ?1", [k], |r| r.get::<_, String>(0))
@@ -271,6 +273,7 @@ fn read_state(local: &Path) -> StateRow {
         meta("last_error"),
         files as u64,
         meta("next_run").parse().ok(),
+        meta("error_since").parse().ok(),
     )
 }
 
@@ -290,7 +293,7 @@ fn load_snapshot() -> Snapshot {
         let AgentState {
             loaded, running, pid, ..
         } = service::state(&spec.label);
-        let (last_check, last_sync, last_result, last_error, files, next_run) = read_state(&spec.local);
+        let (last_check, last_sync, last_result, last_error, files, next_run, error_since) = read_state(&spec.local);
         let recent = synology_drive_rs::recent::read(&spec.local, 100);
         tasks.push(TaskView {
             spec: Some(spec),
@@ -301,6 +304,7 @@ fn load_snapshot() -> Snapshot {
             last_sync,
             last_result,
             last_error,
+            error_since,
             files,
             next_run,
             recent,
@@ -353,6 +357,16 @@ fn task_state(t: &TaskView) -> (&'static str, Health) {
         ("Paused", Health::Paused)
     } else if needs_login(&t.last_error) {
         ("Logged out", Health::Problem)
+    } else if is_network_error(&t.last_error) {
+        // The agent retries by itself: a short drop (Wi-Fi change, sleep, router) is not a
+        // problem yet; only one that lasts is.
+        if t.error_since
+            .is_none_or(|since| now().saturating_sub(since) < RETRY_GRACE_SECS)
+        {
+            (RETRYING, Health::Busy)
+        } else {
+            ("Can't reach NAS", Health::Problem)
+        }
     } else if !t.last_error.is_empty() {
         ("Problem", Health::Problem)
     } else if !t.running {
@@ -519,6 +533,39 @@ mod reopen {
 fn deletes_blocked(err: &str) -> Option<usize> {
     let rest = err.split("would delete ").nth(1)?;
     rest.split(' ').next()?.parse().ok()
+}
+
+/// How long network errors may last before a task counts as having a problem.
+const RETRY_GRACE_SECS: u64 = 15 * 60;
+/// The badge of a task waiting for the network to come back.
+pub(crate) const RETRYING: &str = "Retrying…";
+
+/// Errors from the network rather than from the NAS or the files: the connection dropped, timed
+/// out, or the Mac has no route right now. The agent retries these on its own.
+fn is_network_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    [
+        "os error 32)", // broken pipe
+        "os error 49)", // can't assign requested address (interface went away)
+        "os error 50)", // network is down
+        "os error 51)", // network is unreachable
+        "os error 54)", // connection reset by peer
+        "os error 57)", // socket is not connected
+        "os error 60)", // timed out
+        "os error 61)", // connection refused
+        "os error 64)", // host is down
+        "os error 65)", // no route to host
+        "broken pipe",
+        "connection reset",
+        "timed out",
+        "close_notify",
+        "unexpected eof",
+        "failed to lookup address",
+        "network is unreachable",
+        "no route to host",
+    ]
+    .iter()
+    .any(|k| e.contains(k))
 }
 
 /// Errors that mean the NAS session is gone: the task needs "Log In Again".
@@ -1278,7 +1325,21 @@ impl App {
                         });
                     let blocked = deletes_blocked(&t.last_error);
                     if !t.last_error.is_empty() && blocked.is_none() {
-                        ui.label(RichText::new(&t.last_error).color(p.red));
+                        if task_state(t).0 == RETRYING {
+                            let since = t
+                                .error_since
+                                .map(|s| format!(" since {}", ago(Some(s))))
+                                .unwrap_or_default();
+                            ui.label(
+                                RichText::new(format!(
+                                    "The connection to the NAS dropped{since}; retrying automatically."
+                                ))
+                                .color(p.orange),
+                            )
+                            .on_hover_text(&t.last_error);
+                        } else {
+                            ui.label(RichText::new(&t.last_error).color(p.red));
+                        }
                     }
                     if let Some(n) = blocked {
                         ui.horizontal_wrapped(|ui| {
@@ -2528,7 +2589,31 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::short_result;
+    use super::*;
+
+    #[test]
+    fn network_drops_retry_before_they_are_a_problem() {
+        let spec = ServiceSpec::default();
+        let t = |err: &str, since: Option<u64>| TaskView {
+            spec: Some(spec.clone()),
+            running: true,
+            last_error: err.into(),
+            error_since: since,
+            ..Default::default()
+        };
+        let drop =
+            "2026-12-14 17:15 UTC action 'pull_event' failed: I/O error: Can't assign requested address (os error 49)";
+        assert_eq!(task_state(&t(drop, Some(now() - 60))), (RETRYING, Health::Busy));
+        assert_eq!(task_state(&t(drop, Some(now() - 3600))).1, Health::Problem);
+        assert_eq!(
+            task_state(&t("upload failed: permission denied (0x1234)", Some(now()))).1,
+            Health::Problem
+        );
+        assert!(is_network_error(
+            "peer closed connection without sending TLS close_notify"
+        ));
+        assert!(!is_network_error("would delete 25 items"));
+    }
 
     #[test]
     fn results_are_shortened() {

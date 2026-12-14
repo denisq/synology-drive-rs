@@ -143,6 +143,7 @@ fn model(snap: &Snapshot) -> Model {
     let states: Vec<_> = specs.iter().map(|(t, _)| crate::task_state(t)).collect();
     let broken = states.iter().filter(|(_, h)| *h == crate::Health::Problem).count();
     let all_paused = !specs.is_empty() && specs.iter().all(|(_, s)| s.paused);
+    let retrying = states.iter().any(|(l, _)| *l == crate::RETRYING);
     let status = if snap.account.is_none() {
         "SDrive: not signed in".to_owned()
     } else if specs.is_empty() {
@@ -151,6 +152,8 @@ fn model(snap: &Snapshot) -> Model {
         format!("SDrive: {broken} task(s) need attention")
     } else if all_paused {
         "SDrive: paused".to_owned()
+    } else if retrying {
+        "SDrive: reconnecting to the NAS…".to_owned()
     } else {
         "SDrive: everything up to date".to_owned()
     };
@@ -192,7 +195,7 @@ fn model(snap: &Snapshot) -> Model {
         State::Idle
     } else if broken > 0 {
         State::Attention
-    } else if all_paused {
+    } else if all_paused || retrying {
         State::Paused
     } else {
         State::Good

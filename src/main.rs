@@ -2317,6 +2317,19 @@ fn app_cmd(cmd: &AppCmd) -> Result<i32> {
     }
 }
 
+/// A failed pass: the latest error, and since when the task has been failing (kept until a pass
+/// succeeds), so the app can tell a short network drop from a lasting problem.
+fn record_error(d: &StateDb, e: &str) -> Result<()> {
+    d.set_meta("last_error", &format!("{} {e}", ts()))?;
+    if d.meta("error_since")?.unwrap_or_default().is_empty() {
+        d.set_meta(
+            "error_since",
+            &mirror::unix_secs(std::time::SystemTime::now()).to_string(),
+        )?;
+    }
+    Ok(())
+}
+
 fn ts() -> String {
     format!("{} UTC", fmt::utc(mirror::unix_secs(std::time::SystemTime::now())))
 }
@@ -2411,6 +2424,7 @@ impl SyncCtx {
         {
             d.set_meta("last_check", &now.to_string())?;
             d.set_meta("last_error", "")?;
+            d.set_meta("error_since", "")?;
             return Ok(PassResult {
                 noop: true,
                 deferred: false,
@@ -2538,6 +2552,7 @@ impl SyncCtx {
         db.set_meta("last_check", &now.to_string())?;
         db.set_meta("last_result", &summary)?;
         db.set_meta("last_error", "")?;
+        db.set_meta("error_since", "")?;
         // Only a clean, settled pass may be skipped next time; our own writes changed the journal
         // and the folder, so the next pass re-checks once.
         let noop = plan.is_noop();
@@ -2651,7 +2666,7 @@ fn two_way(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> Re
                 if absolute(local)?.join(mirror::STATE_DIR).exists()
                     && let Ok(d) = StateDb::open(&absolute(local)?)
                 {
-                    let _ = d.set_meta("last_error", &format!("{} {e:#}", ts()));
+                    let _ = record_error(&d, &format!("{e:#}"));
                 }
                 ctx = None;
                 let w = backoff;
@@ -2729,7 +2744,11 @@ fn scheduled(cli: &Cli, local: &std::path::Path, remote: &str, o: &SyncOpts) -> 
                 }
                 Err(e) => {
                     eprintln!("[{}] error: {e:#}; retrying in {}s", ts(), backoff.as_secs());
-                    set_meta("last_error", format!("{} {e:#}", ts()));
+                    if dest.join(mirror::STATE_DIR).exists()
+                        && let Ok(d) = StateDb::open(&dest)
+                    {
+                        let _ = record_error(&d, &format!("{e:#}"));
+                    }
                     ctx = None;
                     next = now() + backoff.as_secs();
                     backoff = (backoff * 2).min(Duration::from_secs(900));
