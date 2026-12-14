@@ -16,6 +16,8 @@ pub enum TrayAction {
     PauseAll,
     ResumeAll,
     OpenFolder(PathBuf),
+    /// Open the app on the Tasks page at this task (its folder), e.g. to read its error.
+    ShowTask(PathBuf),
     /// Show a synced file in Finder.
     Reveal(PathBuf),
     /// Open the app on the Activity page.
@@ -66,6 +68,29 @@ fn dot(h: crate::Health) -> &'static str {
         crate::Health::Good => "🟢",
         crate::Health::Paused | crate::Health::Busy => "🟡",
         crate::Health::Problem => "🔴",
+    }
+}
+
+/// What clicking a task's line does: its folder, or the app on the task when it has a problem.
+fn task_click(t: &TaskSection) -> TrayAction {
+    if t.health == crate::Health::Problem {
+        TrayAction::ShowTask(t.folder.clone())
+    } else {
+        TrayAction::OpenFolder(t.folder.clone())
+    }
+}
+
+/// While a menu is open AppKit runs the main run loop in event-tracking mode.
+#[cfg(target_os = "macos")]
+fn menu_is_open() -> bool {
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send};
+    use objc2_foundation::NSString;
+    unsafe {
+        let rl: Retained<AnyObject> = msg_send![class!(NSRunLoop), currentRunLoop];
+        let mode: Option<Retained<NSString>> = msg_send![&*rl, currentMode];
+        mode.is_some_and(|m| m.to_string() == "NSEventTrackingRunLoopMode")
     }
 }
 
@@ -212,8 +237,21 @@ impl Tray {
     /// Rebuild the menu when what it shows changed.
     pub fn update(&mut self, snap: &Snapshot) {
         let m = model(snap);
-        let signature = format!("{m:?}");
+        let mut signature = format!("{m:?}");
+        // SDRIVE_DEBUG_MENU_CHURN=1: treat every refresh as a change (to test an open menu).
+        if std::env::var_os("SDRIVE_DEBUG_MENU_CHURN").is_some() {
+            signature.push_str(&format!("{:?}", std::time::Instant::now()));
+        }
         if signature == self.signature {
+            return;
+        }
+        // Replacing the menu while it is open closes it under the pointer (the "checked … ago"
+        // texts change every minute). Wait until it is closed; the next refresh catches up.
+        #[cfg(target_os = "macos")]
+        if menu_is_open() {
+            if std::env::var_os("SDRIVE_DEBUG_MENU").is_some() {
+                eprintln!("menu open: rebuild deferred");
+            }
             return;
         }
         self.signature = signature;
@@ -251,21 +289,20 @@ impl Tray {
             State::Attention => "🔴",
             State::Idle => "⚪️",
         };
-        let _ = menu.append(&IconMenuItem::new(
-            format!("{overall}  {}", m.status),
-            false,
-            None,
-            None,
-        ));
+        // The summary line opens the app when something needs attention.
+        let summary = IconMenuItem::new(format!("{overall}  {}", m.status), m.alert, None, None);
+        if m.alert {
+            actions.borrow_mut().insert(summary.id().clone(), TrayAction::Open);
+        }
+        let _ = menu.append(&summary);
         let inline = m.tasks.len() <= 3;
         for t in &m.tasks {
             let _ = menu.append(&PredefinedMenuItem::separator());
             if inline {
-                // Section: the task (status dot; click opens its folder), then its latest changes.
+                // Section: the task (status dot; click opens its folder, or the app on the task
+                // when it has a problem), then its latest changes.
                 let head = IconMenuItem::new(format!("{}  {}", dot(t.health), t.title), true, None, None);
-                actions
-                    .borrow_mut()
-                    .insert(head.id().clone(), TrayAction::OpenFolder(t.folder.clone()));
+                actions.borrow_mut().insert(head.id().clone(), task_click(t));
                 let _ = menu.append(&head);
                 if t.recent.is_empty() {
                     icon_item(&top, "    No changes yet", None, false, None);
@@ -285,6 +322,15 @@ impl Tray {
                 let add_sub = |it: &IconMenuItem| {
                     let _ = sub.append(it);
                 };
+                if t.health == crate::Health::Problem {
+                    icon_item(
+                        &add_sub,
+                        "Show Problem in SDrive…",
+                        Some("conflict"),
+                        true,
+                        Some(TrayAction::ShowTask(t.folder.clone())),
+                    );
+                }
                 icon_item(
                     &add_sub,
                     "Show in Finder",
@@ -347,6 +393,28 @@ impl Tray {
         #[cfg(target_os = "macos")]
         style_dots(&menu);
         self.icon.set_menu(Some(Box::new(menu)));
+        // SDRIVE_DEBUG_MENU_CLICK=1: open the real menu-bar menu once, 3 s after start, from the
+        // run loop (like a click), and close it 8 s later.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("SDRIVE_DEBUG_MENU_CLICK").is_some() && !self.popped {
+            self.popped = true;
+            if let Some(item) = self.icon.ns_status_item() {
+                unsafe {
+                    let m = &*(ns_ptr as *const objc2_app_kit::NSMenu);
+                    item.setMenu(Some(m));
+                    let button: *mut objc2::runtime::AnyObject = objc2::msg_send![&*item, button];
+                    let nil: *const objc2::runtime::AnyObject = std::ptr::null();
+                    let _: () = objc2::msg_send![button, performSelector: objc2::sel!(performClick:), withObject: nil, afterDelay: 3.0f64];
+                }
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_secs(11));
+                    let m = ns_ptr as *mut objc2::runtime::AnyObject;
+                    unsafe {
+                        let _: () = objc2::msg_send![m, cancelTracking];
+                    }
+                });
+            }
+        }
         // SDRIVE_DEBUG_MENU_POPUP=1: open the menu once for 4 s (to screenshot it), then close it.
         #[cfg(target_os = "macos")]
         if popup {

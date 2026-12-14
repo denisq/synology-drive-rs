@@ -906,6 +906,8 @@ struct App {
     restore: Option<RestoreForm>,
     login: LoginForm,
     activity_label: Option<String>,
+    /// Scroll the Tasks page to this task once (from the menu-bar menu).
+    focus_task: Option<std::path::PathBuf>,
     /// Activity page: the raw agent log instead of the list of changes.
     activity_log: bool,
     activity_text: String,
@@ -995,6 +997,7 @@ impl App {
             restore: None,
             login,
             activity_label: None,
+            focus_task: None,
             activity_log: false,
             activity_text: String::new(),
             activity_at: None,
@@ -1169,6 +1172,11 @@ impl App {
                     Health::Paused | Health::Busy => p.orange,
                     Health::Problem => p.red,
                 };
+                if self.focus_task.as_ref() == Some(&spec.local) {
+                    self.focus_task = None;
+                    let at = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(1.0, 1.0));
+                    ui.scroll_to_rect(at, Some(egui::Align::TOP));
+                }
                 card_frame(ui).show(ui, |ui| {
                     ui.set_width(ui.available_width() - 2.0);
                     ui.horizontal(|ui| {
@@ -2362,6 +2370,14 @@ impl App {
             T::SyncAll => each("sync", false),
             T::PauseAll => each("pause", false),
             T::ResumeAll => each("resume", true),
+            T::ShowTask(local) => {
+                self.page = Page::Tasks;
+                self.focus_task = Some(local);
+                self.shown = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                Vec::new()
+            }
             T::OpenFolder(p) => {
                 let _ = Command::new("open").arg(p).spawn();
                 Vec::new()

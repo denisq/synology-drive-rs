@@ -322,8 +322,20 @@ fn write_file_provider(app: &Path, build_number: u64) -> Result<bool> {
         // Finder's sidebar shows CFBundleSymbolName (a template symbol) next to the on-demand
         // location, like Google Drive's; the icns is for System Settings' extension list.
         std::fs::create_dir_all(appex.join("Resources"))?;
-        std::fs::write(appex.join("Resources/AppIcon.icns"), APP_ICON)?;
-        std::fs::write(appex.join("Resources/Assets.car"), SIDEBAR_SYMBOL)?;
+        // Finder and iconservices keep these mapped: rewriting one in place leaves them a broken
+        // copy (the sidebar S went missing after updates). Replace a file only when it changed,
+        // and by renaming a new file over it, so readers keep the old one intact.
+        let replace = |path: PathBuf, bytes: &[u8]| -> Result<()> {
+            if std::fs::read(&path).is_ok_and(|old| old == bytes) {
+                return Ok(());
+            }
+            let tmp = path.with_extension("new");
+            std::fs::write(&tmp, bytes)?;
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        };
+        replace(appex.join("Resources/AppIcon.icns"), APP_ICON)?;
+        replace(appex.join("Resources/Assets.car"), SIDEBAR_SYMBOL)?;
         write_exe(app.join("Contents/MacOS/sdrive-fp-host"), FP_HOST)?;
         let version = env!("CARGO_PKG_VERSION");
         std::fs::write(
