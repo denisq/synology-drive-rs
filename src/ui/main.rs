@@ -4,6 +4,9 @@
 //! roots, own session only, dry-run validation, delete limits) apply to the app as well. The app
 //! itself only reads: the service registry, each pair's state database (read-only) and its log.
 
+// No console window on Windows.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod finder;
 mod tray;
 
@@ -15,7 +18,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Theme, Visuals};
 use egui_phosphor::regular as ph;
 use synology_drive_rs::service::{self, AgentState, ServiceSpec};
-use synology_drive_rs::{fmt, profile};
+use synology_drive_rs::{fmt, platform, profile};
+
+const SDRIVE_EXE: &str = if cfg!(windows) { "sdrive.exe" } else { "sdrive" };
+
+/// Interface text is written for the Mac; elsewhere name what people have there.
+fn os(s: &str) -> String {
+    if cfg!(target_os = "macos") {
+        return s.to_owned();
+    }
+    let (files, keys) = if cfg!(windows) {
+        ("Explorer", "Windows Credential Manager")
+    } else {
+        ("Files", "keyring")
+    };
+    s.replace("Keychain", keys)
+        .replace("Finder", files)
+        .replace("Mac", "PC")
+}
 
 // ---------------------------------------------------------------------------------------------
 // Look
@@ -545,16 +565,26 @@ pub(crate) const RETRYING: &str = "Retrying…";
 fn is_network_error(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
     [
-        "os error 32)", // broken pipe
-        "os error 49)", // can't assign requested address (interface went away)
-        "os error 50)", // network is down
-        "os error 51)", // network is unreachable
-        "os error 54)", // connection reset by peer
-        "os error 57)", // socket is not connected
-        "os error 60)", // timed out
-        "os error 61)", // connection refused
-        "os error 64)", // host is down
-        "os error 65)", // no route to host
+        "os error 32)",    // broken pipe
+        "os error 49)",    // can't assign requested address (interface went away)
+        "os error 50)",    // network is down
+        "os error 51)",    // network is unreachable
+        "os error 54)",    // connection reset by peer
+        "os error 57)",    // socket is not connected
+        "os error 60)",    // timed out
+        "os error 61)",    // connection refused
+        "os error 64)",    // host is down
+        "os error 65)",    // no route to host
+        "os error 10049)", // the same on Windows (WSAEADDRNOTAVAIL, WSAENETDOWN, …)
+        "os error 10050)",
+        "os error 10051)",
+        "os error 10053)",
+        "os error 10054)",
+        "os error 10057)",
+        "os error 10060)",
+        "os error 10061)",
+        "os error 10064)",
+        "os error 10065)",
         "broken pipe",
         "connection reset",
         "timed out",
@@ -584,7 +614,7 @@ fn needs_login(err: &str) -> bool {
 
 /// A local path as people read it: `~/…` under the home folder.
 fn tilde(p: &Path) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = platform::home().display().to_string();
     let s = p.display().to_string();
     match s.strip_prefix(&home) {
         Some(rest) if !home.is_empty() => format!("~{rest}"),
@@ -626,17 +656,22 @@ fn ago(t: Option<u64>) -> String {
 /// The `sdrive` next to this app, else the one on PATH (or in ~/.cargo/bin).
 fn sdrive_bin() -> PathBuf {
     if let Ok(me) = std::env::current_exe() {
-        let sib = me.with_file_name("sdrive");
+        let sib = me.with_file_name(SDRIVE_EXE);
         if sib.exists() {
             return sib;
         }
     }
-    let cargo = PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cargo/bin/sdrive");
-    if cargo.exists() { cargo } else { PathBuf::from("sdrive") }
+    let cargo = platform::home().join(".cargo/bin").join(SDRIVE_EXE);
+    if cargo.exists() {
+        cargo
+    } else {
+        PathBuf::from(SDRIVE_EXE)
+    }
 }
 
 fn run_cli(args: &[String], stdin: Option<String>) -> Result<String, String> {
     let mut cmd = Command::new(sdrive_bin());
+    platform::quiet(&mut cmd);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     if stdin.is_some() {
         cmd.stdin(Stdio::piped());
@@ -720,7 +755,8 @@ impl Conflict {
             Self::KeepBoth => "Keep both copies (recommended)",
             Self::Newer => "Newer modification time wins",
             Self::Server => "NAS version wins",
-            Self::Local => "This Mac's version wins",
+            Self::Local if cfg!(target_os = "macos") => "This Mac's version wins",
+            Self::Local => "This PC's version wins",
         }
     }
 }
@@ -730,8 +766,10 @@ use synology_drive_rs::sync::Direction;
 fn direction_label(d: Direction) -> &'static str {
     match d {
         Direction::TwoWay => "Two-way (recommended)",
-        Direction::DownloadOnly => "Download only: NAS → this Mac",
-        Direction::UploadOnly => "Upload only: this Mac → NAS",
+        Direction::DownloadOnly if cfg!(target_os = "macos") => "Download only: NAS → this Mac",
+        Direction::DownloadOnly => "Download only: NAS → this PC",
+        Direction::UploadOnly if cfg!(target_os = "macos") => "Upload only: this Mac → NAS",
+        Direction::UploadOnly => "Upload only: this PC → NAS",
     }
 }
 
@@ -824,7 +862,7 @@ impl AddForm {
             when: When::Continuous,
             daily_at: "03:00".into(),
             nas: String::new(),
-            local: format!("{}/SynologyDriveTest/", std::env::var("HOME").unwrap_or_default()),
+            local: format!("{}/SynologyDriveTest/", platform::home().display()),
             remote: "home/sdrive-test".into(),
             conflict: Conflict::KeepBoth,
             merge_existing: false,
@@ -1114,6 +1152,10 @@ impl App {
             (Page::Official, ph::FIRST_AID_KIT, "Official client"),
             (Page::Account, ph::HARD_DRIVES, "NAS connections"),
         ] {
+            // The diagnosis reads macOS logs and the Mac client's databases.
+            if page == Page::Official && !cfg!(target_os = "macos") {
+                continue;
+            }
             let sel = self.page == page;
             let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1203,10 +1245,13 @@ impl App {
             card_frame(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width() - 2.0);
                 ui.label(RichText::new("No tasks yet").strong().size(15.0));
-                ui.label(
+                ui.label(if cfg!(target_os = "macos") {
                     "Sync keeps a folder on this Mac and one on your NAS identical; Backup copies a Mac folder to \
-                     the NAS; On-demand shows a NAS folder in Finder and downloads files only when you open them.",
-                );
+                         the NAS; On-demand shows a NAS folder in Finder and downloads files only when you open them."
+                } else {
+                    "Sync keeps a folder on this PC and one on your NAS identical; Backup copies a PC folder to \
+                         the NAS."
+                });
             });
             return;
         }
@@ -1263,18 +1308,18 @@ impl App {
                         .num_columns(2)
                         .spacing([12.0, 4.0])
                         .show(ui, |ui| {
-                            ui.label(RichText::new("This Mac").color(p.text2));
+                            ui.label(RichText::new(os("This Mac")).color(p.text2));
                             ui.horizontal(|ui| {
                                 ui.label(tilde(&spec.local));
                                 // The path's own action sits next to it, like a link.
                                 let link = egui::Button::new(
-                                    RichText::new(with_icon(ph::ARROW_SQUARE_OUT, "Show in Finder"))
+                                    RichText::new(with_icon(ph::ARROW_SQUARE_OUT, &os("Show in Finder")))
                                         .size(12.5)
                                         .color(p.accent),
                                 )
                                 .frame(false);
                                 if ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    let _ = Command::new("open").arg(&spec.local).spawn();
+                                    platform::open_path(&spec.local);
                                 }
                             });
                             ui.end_row();
@@ -1344,12 +1389,12 @@ impl App {
                     if let Some(n) = blocked {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(format!(
+                                RichText::new(os(&format!(
                                     "Safety stop: this sync would delete {n} items, more than {} at once. Check it was \
                                      you; deleted files go to the Drive recycle bin (NAS side) or to .trash in the folder \
                                      (Mac side).",
                                     spec.max_deletes
-                                ))
+                                )))
                                 .color(p.red),
                             );
                             if ui.button(with_icon(ph::TRASH, &format!("Allow Deleting {n} Items"))).clicked() {
@@ -1426,7 +1471,7 @@ impl App {
                                 elsewhere: false,
                                 to: format!(
                                     "{}/Downloads/{} (restored)",
-                                    std::env::var("HOME").unwrap_or_default(),
+                                    platform::home().display(),
                                     spec.local
                                         .file_name()
                                         .map(|n| n.to_string_lossy().into_owned())
@@ -1478,7 +1523,7 @@ impl App {
             for od in &snap.ondemand {
                 let finder = format!(
                     "{}/Library/CloudStorage/SDrive-{}",
-                    std::env::var("HOME").unwrap_or_default(),
+                    platform::home().display(),
                     od.name
                 );
                 card_frame(ui).show(ui, |ui| {
@@ -1522,13 +1567,13 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.label(format!("Locations › SDrive-{}", od.name));
                                 let link = egui::Button::new(
-                                    RichText::new(with_icon(ph::ARROW_SQUARE_OUT, "Show in Finder"))
+                                    RichText::new(with_icon(ph::ARROW_SQUARE_OUT, &os("Show in Finder")))
                                         .size(12.5)
                                         .color(p.accent),
                                 )
                                 .frame(false);
                                 if ui.add(link).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                    let _ = Command::new("open").arg(&finder).spawn();
+                                    platform::open_path(Path::new(&finder));
                                 }
                             });
                             ui.end_row();
@@ -1688,9 +1733,11 @@ impl App {
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(path) = found
-                                && ui.button(with_icon(ph::ARROW_SQUARE_OUT, "Show in Finder")).clicked()
+                                && ui
+                                    .button(with_icon(ph::ARROW_SQUARE_OUT, &os("Show in Finder")))
+                                    .clicked()
                             {
-                                let _ = Command::new("open").arg("-R").arg(path).spawn();
+                                platform::reveal(path);
                             }
                             ui.label(RichText::new(ago(Some(c.ts))).size(12.0).color(p.text2));
                         });
@@ -1827,7 +1874,7 @@ impl App {
                     });
                 }
                 ui.label(
-                    RichText::new("Session tokens are in your Keychain; passwords are never stored.")
+                    RichText::new(os("Session tokens are in your Keychain; passwords are never stored."))
                         .size(11.5)
                         .color(p.text2),
                 );
@@ -2010,13 +2057,15 @@ impl App {
                         let mut kind = if f.ondemand { 2 } else if f.backup { 1 } else { 0 };
                         ui.selectable_value(&mut kind, 0, with_icon(ph::ARROWS_CLOCKWISE, "Sync"));
                         ui.selectable_value(&mut kind, 1, with_icon(ph::CLOUD_ARROW_UP, "Backup"));
-                        ui.selectable_value(&mut kind, 2, with_icon(ph::CLOUD, "On-demand"));
+                        if cfg!(target_os = "macos") {
+                            ui.selectable_value(&mut kind, 2, with_icon(ph::CLOUD, "On-demand"));
+                        }
                         f.backup = kind == 1;
                         f.ondemand = kind == 2;
                     });
                 });
                 ui.label(
-                    RichText::new(if f.ondemand {
+                    RichText::new(os(if f.ondemand {
                         "On-demand: a NAS folder appears in Finder (Locations). Files take no space until you open \
                          them; right-click › Remove Download frees it again. Changes you make there go to the NAS."
                     } else if f.backup {
@@ -2025,7 +2074,7 @@ impl App {
                          Get files back with Restore."
                     } else {
                         "Sync: keeps a folder on this Mac and a folder on the NAS identical, both ways, in the background."
-                    })
+                    }))
                     .color(p.text2),
                 );
                 ui.add_space(8.0);
@@ -2059,7 +2108,7 @@ impl App {
                     return;
                 }
                 egui::Grid::new("add_grid").min_row_height(22.0).num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                    ui.label("Folder on this Mac");
+                    ui.label(os("Folder on this Mac"));
                     ui.add_enabled_ui(!f.editing, |ui| {
                         ui.horizontal(|ui| {
                             ui.add(egui::TextEdit::singleline(&mut f.local).desired_width(330.0));
@@ -2183,14 +2232,14 @@ impl App {
                 ui.add(egui::TextEdit::multiline(&mut f.patterns).desired_rows(2).desired_width(f32::INFINITY));
                 ui.add_space(4.0);
                 if !f.backup {
-                    ui.checkbox(&mut f.keep_on_nas, "Keep files on the NAS when I delete them on this Mac");
+                    ui.checkbox(&mut f.keep_on_nas, os("Keep files on the NAS when I delete them on this Mac"));
                 }
                 if !f.editing {
-                    ui.checkbox(&mut f.merge_existing, "The Mac folder already contains files (merge them; the first sync never deletes)");
+                    ui.checkbox(&mut f.merge_existing, os("The Mac folder already contains files (merge them; the first sync never deletes)"));
                 }
                 ui.checkbox(&mut f.outside_test_root, "Allow a folder outside ~/SynologyDriveTest");
                 ui.label(RichText::new(
-                    "sdrive only writes inside the NAS folder you choose here. Deletions go to the Mac's .trash folder or the \
+                    "sdrive only writes inside the NAS folder you choose here. Deletions go to the local .trash folder or the \
                      Drive recycle bin, and a run that would delete more than 20 items is refused.",
                 ).size(11.5).color(p.text2));
                 });
@@ -2378,18 +2427,28 @@ impl App {
         };
         let mut close = false;
         egui::Modal::new(egui::Id::unique("remove_task"))
-            .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(20)).corner_radius(12))
+            .frame(
+                egui::Frame::popup(&ctx.global_style())
+                    .inner_margin(egui::Margin::same(20))
+                    .corner_radius(12),
+            )
             .show(ctx, |ui| {
                 ui.set_width(440.0);
                 ui.heading("Remove sync task?");
                 ui.label(format!(
-                    "The background sync between {} and {} stops. Files stay where they are, on this Mac and on the NAS.",
+                    "The background sync between {} and {} stops. Files stay where they are, here and on the NAS.",
                     spec.local.display(),
                     synology_drive_rs::paths::display(&spec.remote)
                 ));
                 ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Remove").color(Color32::WHITE)).fill(LIGHT.red)).clicked() {
-                        self.act(ctx, vec!["service".into(), "uninstall".into(), spec.local.display().to_string()]);
+                    if ui
+                        .add(egui::Button::new(RichText::new("Remove").color(Color32::WHITE)).fill(LIGHT.red))
+                        .clicked()
+                    {
+                        self.act(
+                            ctx,
+                            vec!["service".into(), "uninstall".into(), spec.local.display().to_string()],
+                        );
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -2440,11 +2499,11 @@ impl App {
                 Vec::new()
             }
             T::OpenFolder(p) => {
-                let _ = Command::new("open").arg(p).spawn();
+                platform::open_path(&p);
                 Vec::new()
             }
             T::Reveal(p) => {
-                let _ = Command::new("open").arg("-R").arg(p).spawn();
+                platform::reveal(&p);
                 Vec::new()
             }
             T::Activity => {
@@ -2483,6 +2542,12 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(target_os = "macos")]
         if reopen::take() {
+            self.shown = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        #[cfg(not(target_os = "macos"))]
+        if std::fs::remove_file(show_request()).is_ok() {
             self.shown = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -2567,9 +2632,37 @@ impl eframe::App for App {
     }
 }
 
+/// Left by a second launch: the running app shows its window (macOS does this by itself).
+#[cfg(not(target_os = "macos"))]
+fn show_request() -> PathBuf {
+    profile::config_dir().join("show-window")
+}
+
+/// Only one app per user. `None`: another one runs and was asked to show itself.
+#[cfg(not(target_os = "macos"))]
+fn only_instance(hidden: bool) -> Option<std::fs::File> {
+    let _ = std::fs::create_dir_all(profile::config_dir());
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(profile::config_dir().join("ui.lock"))
+        .ok()?;
+    if f.try_lock().is_ok() {
+        let _ = std::fs::remove_file(show_request());
+        return Some(f);
+    }
+    if !hidden {
+        let _ = std::fs::write(show_request(), "");
+    }
+    None
+}
+
 fn main() {
     // `--hidden` (the login item): start in the menu bar only, like other sync apps.
     let hidden = std::env::args().any(|a| a == "--hidden");
+    #[cfg(not(target_os = "macos"))]
+    let Some(_only) = only_instance(hidden) else { return };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("SDrive")

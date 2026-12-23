@@ -59,7 +59,7 @@ pub struct ServiceSpec {
 }
 
 fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default()
+    crate::platform::home()
 }
 
 /// Stable, readable label: prefix + folder name + 8 hex chars of the full path.
@@ -177,6 +177,11 @@ fn rotate_log(path: &Path, max: u64) -> Result<bool> {
 }
 
 pub fn log_path(label: &str) -> PathBuf {
+    #[cfg(windows)]
+    return crate::platform::local_data()
+        .join("sdrive/logs")
+        .join(format!("{label}.log"));
+    #[cfg(not(windows))]
     home().join("Library/Logs/sdrive").join(format!("{label}.log"))
 }
 
@@ -701,16 +706,28 @@ pub fn install(spec: &ServiceSpec) -> Result<PathBuf> {
             &["--user", "enable", "--now", &format!("{}.service", spec.label)],
         )?;
         p
+    } else if cfg!(windows) {
+        log_path(&spec.label)
     } else {
-        bail!("background service is supported on macOS and Linux only");
+        bail!("background service is supported on macOS, Windows and Linux only");
     };
     let mut reg = registry()?;
+    // The Windows agent reads its task from the registry file: stop, save, then start.
+    #[cfg(windows)]
+    {
+        windows::check_agent(spec)?;
+        windows::stop(&spec.label)?;
+    }
     reg.insert(spec.label.clone(), spec.clone());
     save_registry(&reg)?;
+    #[cfg(windows)]
+    windows::enable(spec)?;
     Ok(path)
 }
 
 pub fn uninstall(label: &str) -> Result<()> {
+    #[cfg(windows)]
+    windows::disable(label)?;
     if cfg!(target_os = "macos") {
         let _ = run("launchctl", &["bootout", &format!("gui/{}/{label}", uid()?)]);
         let p = plist_path(label);
@@ -754,6 +771,8 @@ pub fn pause(label: &str) -> Result<()> {
             &["--user", "disable", "--now", &format!("{label}.service")],
         )?;
     }
+    #[cfg(windows)]
+    windows::disable(label)?;
     spec.paused = true;
     save_registry(&reg)
 }
@@ -777,11 +796,23 @@ pub fn resume(label: &str) -> Result<()> {
         run("systemctl", &["--user", "enable", "--now", &format!("{label}.service")])?;
     }
     spec.paused = false;
-    save_registry(&reg)
+    #[cfg(windows)]
+    let started = spec.clone();
+    save_registry(&reg)?;
+    #[cfg(windows)]
+    windows::enable(&started)?;
+    Ok(())
 }
 
 /// Restart the agent: it runs a full pass right away ("Sync now").
 pub fn restart(label: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let reg = registry()?;
+        let spec = reg.get(label).context("no such background sync")?;
+        windows::stop(label)?;
+        windows::enable(spec)?;
+    }
     if cfg!(target_os = "macos") {
         run("launchctl", &["kickstart", "-k", &format!("gui/{}/{label}", uid()?)])?;
     } else if cfg!(target_os = "linux") {
@@ -800,6 +831,12 @@ pub struct AgentState {
 
 pub fn state(label: &str) -> AgentState {
     let mut st = AgentState::default();
+    #[cfg(windows)]
+    if windows::is_running(label) {
+        st.loaded = true;
+        st.running = true;
+        st.pid = windows::agent_pid(label).map(u64::from);
+    }
     if cfg!(target_os = "macos") {
         let Ok(u) = uid() else { return st };
         let Ok(out) = run("launchctl", &["print", &format!("gui/{u}/{label}")]) else {
@@ -855,6 +892,205 @@ pub fn tail_log(label: &str, n: usize) -> Result<String> {
     let text = std::fs::read_to_string(&p).with_context(|| format!("no log yet at {}", p.display()))?;
     let lines: Vec<&str> = text.lines().collect();
     Ok(lines[lines.len().saturating_sub(n)..].join("\n"))
+}
+
+/// Background syncs on Windows. There is no per-user launchd/systemd, and logon tasks in Task
+/// Scheduler can need administrator rights, so each task gets a value under the user's own `Run`
+/// key (visible, and can be switched off, in Settings > Apps > Startup) that starts
+/// `sdrive-agent.exe <label>`.
+#[cfg(windows)]
+pub mod windows {
+    use std::io::Write;
+    use std::os::windows::process::CommandExt;
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE};
+    use windows_sys::Win32::System::JobObjects as job;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS, GetCurrentProcess,
+    };
+
+    use super::*;
+
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+    fn run_dir() -> PathBuf {
+        crate::platform::local_data().join("sdrive/run")
+    }
+
+    fn lock_path(label: &str) -> PathBuf {
+        run_dir().join(format!("{label}.lock"))
+    }
+
+    fn pid_path(label: &str) -> PathBuf {
+        run_dir().join(format!("{label}.pid"))
+    }
+
+    fn agent_exe(spec: &ServiceSpec) -> PathBuf {
+        spec.binary.with_file_name("sdrive-agent.exe")
+    }
+
+    pub(super) fn check_agent(spec: &ServiceSpec) -> Result<()> {
+        let exe = agent_exe(spec);
+        if !exe.exists() {
+            bail!("{} is missing: keep it next to sdrive.exe", exe.display());
+        }
+        Ok(())
+    }
+
+    /// The agent holds an exclusive lock for as long as it lives, however it ends.
+    pub(super) fn is_running(label: &str) -> bool {
+        std::fs::File::open(lock_path(label))
+            .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    }
+
+    pub(super) fn agent_pid(label: &str) -> Option<u32> {
+        std::fs::read_to_string(pid_path(label)).ok()?.trim().parse().ok()
+    }
+
+    pub(super) fn enable(spec: &ServiceSpec) -> Result<()> {
+        let exe = agent_exe(spec);
+        let line = format!("\"{}\" {}", exe.display(), spec.label);
+        run(
+            "reg",
+            &["add", RUN_KEY, "/v", &spec.label, "/t", "REG_SZ", "/d", &line, "/f"],
+        )?;
+        if is_running(&spec.label) {
+            return Ok(());
+        }
+        // Our own output may be a pipe the app is waiting on; the agent outlives us, so it must
+        // not inherit it (the app would wait forever).
+        // SAFETY: only changes a flag on this process's standard handles.
+        unsafe {
+            for h in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                SetHandleInformation(GetStdHandle(h), HANDLE_FLAG_INHERIT, 0);
+            }
+        }
+        Command::new(&exe)
+            .arg(&spec.label)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .with_context(|| format!("cannot start {}", exe.display()))?;
+        let t = Instant::now();
+        while !is_running(&spec.label) {
+            if t.elapsed() > Duration::from_secs(10) {
+                bail!(
+                    "the background agent did not start; see {}",
+                    log_path(&spec.label).display()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
+    pub(super) fn disable(label: &str) -> Result<()> {
+        // Fails when the value is not there, which is fine.
+        let _ = run("reg", &["delete", RUN_KEY, "/v", label, "/f"]);
+        stop(label)
+    }
+
+    pub(super) fn stop(label: &str) -> Result<()> {
+        // Only a live agent's pid is trusted: Windows reuses the numbers of ended processes.
+        if !is_running(label) {
+            return Ok(());
+        }
+        let pid = agent_pid(label).context("the background agent has no pid file")?;
+        let _ = run("taskkill", &["/PID", &pid.to_string(), "/T", "/F"]);
+        let t = Instant::now();
+        while is_running(label) {
+            if t.elapsed() > Duration::from_secs(10) {
+                bail!("the background agent (pid {pid}) does not stop");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
+    /// Put this process in a job that ends its children with it: a sync must never outlive the
+    /// agent that owns it, or a restarted agent would run a second one on the same folder.
+    fn children_end_with_us() -> Result<()> {
+        // SAFETY: documented call sequence on a fresh job; the handle stays open until exit.
+        unsafe {
+            let j = job::CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            let mut info: job::JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = job::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = !j.is_null()
+                && job::SetInformationJobObject(
+                    j,
+                    job::JobObjectExtendedLimitInformation,
+                    (&raw const info).cast(),
+                    size_of_val(&info) as u32,
+                ) != 0
+                && job::AssignProcessToJobObject(j, GetCurrentProcess()) != 0;
+            if !ok {
+                bail!("cannot create a job object: {}", std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
+    /// The body of `sdrive-agent.exe`.
+    pub fn run_agent(label: &str) -> Result<()> {
+        if !label.starts_with(LABEL_PREFIX) || label.contains(['/', '\\']) {
+            bail!("bad label");
+        }
+        std::fs::create_dir_all(run_dir())?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path(label))?;
+        if lock.try_lock().is_err() {
+            return Ok(()); // already running
+        }
+        std::fs::write(pid_path(label), std::process::id().to_string())?;
+        let log = log_path(label);
+        std::fs::create_dir_all(log.parent().context("no parent")?)?;
+        let say = |m: &str| {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+                let _ = writeln!(f, "agent: {m}");
+            }
+        };
+        if let Err(e) = children_end_with_us() {
+            say(&format!("{e:#}"));
+            return Err(e);
+        }
+        loop {
+            let reg = registry().inspect_err(|e| say(&format!("{e:#}")))?;
+            let Some(spec) = reg.get(label).filter(|s| !s.paused) else {
+                return Ok(());
+            };
+            let _ = rotate_log(&log, 5 << 20);
+            let out = std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
+            let child = Command::new(&spec.binary)
+                .args(args(spec))
+                .stdin(std::process::Stdio::null())
+                .stdout(out.try_clone()?)
+                .stderr(out)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            match child {
+                Ok(mut c) => loop {
+                    if let Some(st) = c.try_wait()? {
+                        say(&format!("sync ended ({st}); starting it again in 30 s"));
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                    let _ = rotate_log(&log, 5 << 20);
+                },
+                Err(e) => say(&format!(
+                    "cannot start {}: {e}; trying again in 30 s",
+                    spec.binary.display()
+                )),
+            }
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 name = "synology-drive-rs"
 version = "0.1.0"
 edition = "2024"
-description = "Unofficial Synology Drive client for macOS: two-way sync, backups and on-demand files (reverse-engineered protocol)"
+description = "Unofficial Synology Drive client for macOS, Windows and Linux: two-way sync, backups and on-demand files (reverse-engineered protocol)"
 license = "MIT"
 repository = "https://github.com/denisq/synology-drive-rs"
 readme = "README.md"
@@ -17,9 +17,6 @@ egui-pop-phosphor = { version = "0.15", optional = true }
 getrandom = "0.4.3"
 md4 = "0.10"
 notify = "9.0.0"
-objc2 = { version = "0.6", optional = true }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSMenu", "NSMenuItem", "NSImage", "NSApplication", "NSRunningApplication", "NSResponder", "NSView", "objc2-core-foundation"], optional = true }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry", "NSString", "NSDictionary", "NSArray", "objc2-core-foundation"], optional = true }
 rfd = { version = "0.18.0", optional = true }
 rpassword = "7.5.5"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
@@ -28,6 +25,14 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 tray-icon = { version = "0.28.0", optional = true }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSMenu", "NSMenuItem", "NSImage", "NSApplication", "NSRunningApplication", "NSResponder", "NSView", "objc2-core-foundation"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry", "NSString", "NSDictionary", "NSArray", "objc2-core-foundation"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Credentials", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Time"] }
 
 [[bin]]
 name = "sdrive"
@@ -38,11 +43,18 @@ name = "sdrive-ui"
 path = "src/ui/main.rs"
 required-features = ["ui"]
 
+# Windows only: the background runner behind `sdrive service`.
+[[bin]]
+name = "sdrive-agent"
+path = "src/agent.rs"
+required-features = ["windows-agent"]
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = true
 
 [features]
+windows-agent = []
 # The desktop app (sdrive-ui): cargo install --path . --features ui
 ui = ["dep:eframe", "dep:rfd", "dep:tray-icon", "dep:egui-pop-phosphor", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]

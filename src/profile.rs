@@ -4,8 +4,10 @@
 //! The token is passed to those tools on stdin, never on the command line. Passwords are never
 //! stored anywhere.
 
+#[cfg(not(windows))]
 use std::io::Write;
 use std::path::PathBuf;
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
@@ -27,11 +29,7 @@ pub struct Profile {
 }
 
 pub fn config_dir() -> PathBuf {
-    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
-        return PathBuf::from(x).join(SERVICE);
-    }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join(".config").join(SERVICE)
+    crate::platform::config_base().join(SERVICE)
 }
 
 /// The connection used when none is named (`profile.json`, the only one before named connections).
@@ -121,6 +119,9 @@ pub fn store_token(account: &str, token: &str) -> Result<()> {
     if token.chars().any(|c| !c.is_ascii_alphanumeric()) {
         bail!("unexpected characters in session token");
     }
+    #[cfg(windows)]
+    return crate::platform::credentials::store(&credential(account), account, token);
+    #[cfg(not(windows))]
     if cfg!(target_os = "macos") {
         // `security -i` reads commands from stdin, so the token is not visible in `ps`.
         let cmd = format!("add-generic-password -U -s {SERVICE} -a \"{account}\" -w {token}\n");
@@ -144,6 +145,24 @@ pub fn store_token(account: &str, token: &str) -> Result<()> {
     }
 }
 
+/// Name of an account's entry in Windows Credential Manager.
+#[cfg(windows)]
+fn credential(account: &str) -> String {
+    format!("{SERVICE}:{account}")
+}
+
+#[cfg(windows)]
+pub fn load_token(account: &str) -> Result<Option<String>> {
+    crate::platform::credentials::load(&credential(account))
+}
+
+#[cfg(windows)]
+pub fn delete_token(account: &str) -> Result<()> {
+    crate::platform::credentials::delete(&credential(account));
+    Ok(())
+}
+
+#[cfg(not(windows))]
 pub fn load_token(account: &str) -> Result<Option<String>> {
     let out = if cfg!(target_os = "macos") {
         Command::new("security")
@@ -163,6 +182,7 @@ pub fn load_token(account: &str) -> Result<Option<String>> {
     Ok((!t.is_empty()).then_some(t))
 }
 
+#[cfg(not(windows))]
 pub fn delete_token(account: &str) -> Result<()> {
     let _ = if cfg!(target_os = "macos") {
         Command::new("security")
@@ -176,6 +196,7 @@ pub fn delete_token(account: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(windows))]
 fn run_with_stdin(prog: &str, args: &[&str], input: &str) -> Result<()> {
     let mut child = Command::new(prog)
         .args(args)

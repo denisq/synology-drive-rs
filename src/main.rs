@@ -1596,7 +1596,7 @@ SDrive then adopts the folder as it is (the first pass merges and never deletes)
 }
 
 fn home_dir() -> std::path::PathBuf {
-    std::env::var_os("HOME").map(Into::into).unwrap_or_default()
+    synology_drive_rs::platform::home()
 }
 
 fn dest_policy(allow_any: bool) -> DestPolicy {
@@ -1934,14 +1934,9 @@ struct SyncOpts {
 }
 
 fn host_tag() -> String {
-    let h = std::process::Command::new("hostname")
-        .arg("-s")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_lowercase())
-        .unwrap_or_default();
+    let h = synology_drive_rs::platform::host_name().to_lowercase();
     let h: String = h.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
-    if h.is_empty() { "this-mac".into() } else { h }
+    if h.is_empty() { "this-computer".into() } else { h }
 }
 
 /// Everything a sync pass needs that survives between passes in --watch mode.
@@ -2043,8 +2038,11 @@ fn ondemand_cmd(cli: &Cli, cmd: &OndemandCmd) -> Result<i32> {
             std::fs::create_dir_all(ondemand_dir())?;
             let path = ondemand_dir().join(format!("{name}.json"));
             std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?;
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            }
             let exe = service::make_app_bundle(&std::env::current_exe()?.canonicalize()?)?;
             let mut args = Vec::new();
             if !cfg.nas.is_empty() {
@@ -2065,7 +2063,7 @@ fn ondemand_cmd(cli: &Cli, cmd: &OndemandCmd) -> Result<i32> {
                 std::thread::sleep(Duration::from_millis(200));
             }
             host(&["add", name, name, &port.to_string(), "-"], Some(&token))?;
-            let home = std::env::var("HOME").unwrap_or_default();
+            let home = home_dir().display().to_string();
             eprintln!(
                 "{} is now in Finder: {home}/Library/CloudStorage/SDrive-{name} (Locations in the sidebar).\n\
 Files download when opened; right-click > Remove Download frees the space.\n\
@@ -2283,7 +2281,7 @@ fn app_cmd(cmd: &AppCmd) -> Result<i32> {
             no_open_at_login,
         } => {
             if !cfg!(target_os = "macos") {
-                bail!("the app bundle is macOS only; run sdrive-ui directly");
+                bail!("the app bundle is macOS only; run sdrive-ui directly (Windows: install.ps1 sets it up)");
             }
             let me = std::env::current_exe()?;
             let exe = service::make_app_bundle(&me)?;
@@ -2434,7 +2432,8 @@ impl SyncCtx {
         for sk in &skipped {
             eprintln!("warning: skipping {sk}");
         }
-        let remote_tree: Vec<_> = mirror::walk(&mut self.client, &remote, 100_000, &mut Vec::new())?
+        let mut left_alone = Vec::new();
+        let mut remote_tree: Vec<_> = mirror::walk(&mut self.client, &remote, 100_000, &mut left_alone)?
             .into_iter()
             .filter(|e| !e.rel.split('/').any(sync::ignored))
             .filter(|e| !o.filter.skips(&e.rel, e.is_dir, e.size))
@@ -2446,7 +2445,15 @@ impl SyncCtx {
         // Selective sync: excluded items drop out of all three views, so nothing happens to them.
         base.retain(|rel, r| !o.filter.skips(rel, r.is_dir, r.size));
         local_tree.retain(|e| !o.filter.skips(&e.rel, e.is_dir, e.size));
-        if !o.filter.is_empty() {
+        for sk in left_alone.iter().filter(|_| cfg!(windows)) {
+            eprintln!("warning: not synced, Windows cannot store this name: {sk}");
+        }
+        if sync::case_insensitive(&dest) {
+            for t in sync::drop_case_twins(&mut remote_tree, &mut local_tree, &base) {
+                eprintln!("warning: not synced, another item has this name in upper/lower case: {t}");
+            }
+        }
+        {
             let kept: std::collections::HashSet<&str> = local_tree.iter().map(|e| e.rel.as_str()).collect();
             unstable.retain(|rel| kept.contains(rel.as_str()));
         }
@@ -2786,9 +2793,9 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
             let remote = drive_path(remote);
             let binary = match binary {
                 Some(b) => absolute(b)?,
-                None => std::env::current_exe()?.canonicalize()?,
+                None => synology_drive_rs::platform::native(&std::env::current_exe()?.canonicalize()?),
             };
-            if binary.components().any(|c| c.as_os_str() == "target") && binary.to_string_lossy().contains("/target/") {
+            if binary.components().any(|c| c.as_os_str() == "target") {
                 bail!(
                     "{} is a cargo build output that changes on every build; install a stable copy first \
                      (`cargo install --path .`, then run that sdrive) or pass --binary",
@@ -3150,7 +3157,7 @@ fn versions_cmd(
         let dest = match to {
             Some(p) => p.to_path_buf(),
             None => {
-                let dl = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Downloads");
+                let dl = home_dir().join("Downloads");
                 version_file_name(&dl, &info.name, ver.modified.max(ver.created))
             }
         };

@@ -12,8 +12,10 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 
 pub fn data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join("Library/Application Support/SynologyDrive")
+    #[cfg(windows)]
+    return crate::platform::local_data().join("SynologyDrive");
+    #[cfg(not(windows))]
+    crate::platform::home().join("Library/Application Support/SynologyDrive")
 }
 
 pub struct Snapshot {

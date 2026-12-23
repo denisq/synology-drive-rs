@@ -31,9 +31,44 @@ pub struct Tray {
     actions: HashMap<MenuId, TrayAction>,
     signature: String,
     alert: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     popped: bool,
 }
 
+/// The menu bar tints a black template image; other systems show the picture as it is, on a light
+/// or dark bar: the coloured app icon, with a red dot when something needs attention.
+#[cfg(not(target_os = "macos"))]
+fn load_icon(alert: bool) -> Option<Icon> {
+    const SIZE: u32 = 32;
+    let d = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon_256.png")).ok()?;
+    let step = d.width / SIZE;
+    let mut out = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let (mut sum, mut alpha) = ([0u32; 3], 0u32);
+            for (dx, dy) in (0..step).flat_map(|dy| (0..step).map(move |dx| (dx, dy))) {
+                let i = (((y * step + dy) * d.width + x * step + dx) * 4) as usize;
+                let a = u32::from(d.rgba[i + 3]);
+                alpha += a;
+                for (s, c) in sum.iter_mut().zip(&d.rgba[i..i + 3]) {
+                    *s += u32::from(*c) * a;
+                }
+            }
+            let mut px = [0, 0, 0, (alpha / (step * step)) as u8];
+            for (p, s) in px.iter_mut().zip(sum) {
+                *p = s.checked_div(alpha).unwrap_or(0) as u8;
+            }
+            let (cx, cy) = (x as i32 - 24, y as i32 - 24);
+            if alert && cx * cx + cy * cy <= 49 {
+                px = [220, 38, 38, 255];
+            }
+            out.extend(px);
+        }
+    }
+    Icon::from_rgba(out, SIZE, SIZE).ok()
+}
+
+#[cfg(target_os = "macos")]
 fn load_icon(alert: bool) -> Option<Icon> {
     let bytes: &[u8] = if alert {
         include_bytes!("../../assets/tray-alert@2x.png")
@@ -220,8 +255,12 @@ impl Tray {
             let _ = tx.send(ev);
             ctx.request_repaint();
         })));
-        let icon = TrayIconBuilder::new()
-            .with_icon_templated(load_icon(false)?)
+        let icon = TrayIconBuilder::new();
+        #[cfg(target_os = "macos")]
+        let icon = icon.with_icon_templated(load_icon(false)?);
+        #[cfg(not(target_os = "macos"))]
+        let icon = icon.with_icon(load_icon(false)?);
+        let icon = icon
             .with_tooltip("SDrive")
             .with_menu(Box::new(Menu::new()))
             .build()
@@ -260,7 +299,10 @@ impl Tray {
         self.signature = signature;
         if m.alert != self.alert {
             self.alert = m.alert;
+            #[cfg(target_os = "macos")]
             let _ = self.icon.set_icon_templated(load_icon(m.alert));
+            #[cfg(not(target_os = "macos"))]
+            let _ = self.icon.set_icon(load_icon(m.alert));
         }
         let menu = Menu::new();
         let actions = std::cell::RefCell::new(HashMap::new());
@@ -336,7 +378,7 @@ impl Tray {
                 }
                 icon_item(
                     &add_sub,
-                    "Show in Finder",
+                    &crate::os("Show in Finder"),
                     Some("folder"),
                     true,
                     Some(TrayAction::OpenFolder(t.folder.clone())),
@@ -499,6 +541,7 @@ fn style_dots(menu: &Menu) {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DotColor {
     Green,
@@ -508,6 +551,7 @@ enum DotColor {
 }
 
 /// `"🟢  Home"` -> (Green, "Home").
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn split_dot(title: &str) -> Option<(DotColor, &str)> {
     let table = [
         ("🟢", DotColor::Green),
@@ -523,6 +567,8 @@ fn split_dot(title: &str) -> Option<(DotColor, &str)> {
 
 /// SDRIVE_DEBUG_MENU=1: print each native menu item and its image (macOS).
 fn debug_menu(menu: &Menu) {
+    #[cfg(not(target_os = "macos"))]
+    let _ = menu;
     #[cfg(target_os = "macos")]
     {
         use tray_icon::menu::ContextMenu;

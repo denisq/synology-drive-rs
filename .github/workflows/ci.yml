@@ -19,3 +19,29 @@ jobs:
       - name: desktop app (macOS)
         if: runner.os == 'macOS'
         run: cargo clippy --all-targets --features ui -- -D warnings
+  windows-lint:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --features ui,windows-agent -- -D warnings
+  windows-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --no-fail-fast --features ui,windows-agent
+      - run: cargo build --features ui,windows-agent
+      - name: background task and app start
+        shell: powershell
+        run: .\tests\windows-smoke.ps1 -Bin target\debug -Shots shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-screens
+          path: shots
+          if-no-files-found: ignore

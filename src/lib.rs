@@ -12,6 +12,7 @@ pub mod fmt;
 pub mod mirror;
 pub mod official;
 pub mod paths;
+pub mod platform;
 pub mod pobject;
 pub mod profile;
 pub mod quickconnect;

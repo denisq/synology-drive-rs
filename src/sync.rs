@@ -53,6 +53,74 @@ pub fn ignored(name: &str) -> bool {
         || name.contains(".sb-")
         || name == mirror::STATE_DIR
         || name == mirror::TRASH_DIR
+        || (cfg!(windows) && (name.eq_ignore_ascii_case("desktop.ini") || name.eq_ignore_ascii_case("Thumbs.db")))
+}
+
+/// Whether the disk holding `dest` treats `A` and `a` as the same name (macOS and Windows
+/// normally do). Before the first sync there is no `.sdrive` to look at: assume the usual.
+pub fn case_insensitive(dest: &Path) -> bool {
+    if dest.join(mirror::STATE_DIR).exists() {
+        dest.join(mirror::STATE_DIR.to_uppercase()).exists()
+    } else {
+        cfg!(any(target_os = "macos", windows))
+    }
+}
+
+/// On a disk that cannot hold both `A.txt` and `a.txt`, keep one of each such pair and leave the
+/// rest alone on both sides. Without this the second download replaces the first, whose name is
+/// then missing here, and the next pass would delete it on the NAS.
+///
+/// Kept: the item that is already synced or present here under exactly that name, else the
+/// oldest on the NAS. When an unrelated local item has the same name in another case, neither
+/// side is touched. Returns the names left alone.
+pub fn drop_case_twins(
+    remote: &mut Vec<RemoteEntry>,
+    local: &mut Vec<LocalEntry>,
+    base: &BTreeMap<String, StateRow>,
+) -> Vec<String> {
+    let here: BTreeSet<String> = local.iter().map(|e| e.rel.clone()).collect();
+    let here_lower: HashMap<String, String> = here.iter().map(|r| (r.to_lowercase(), r.clone())).collect();
+    let synced_ids: BTreeSet<&str> = base.values().map(|b| b.file_id.as_str()).collect();
+    let mut order: Vec<&RemoteEntry> = remote.iter().collect();
+    order.sort_by_key(|e| {
+        (
+            e.rel.matches('/').count(),
+            !(here.contains(&e.rel) && base.contains_key(&e.rel)),
+            !synced_ids.contains(e.file_id.as_str()),
+            !here.contains(&e.rel),
+            e.file_id.len(),
+            e.file_id.clone(),
+        )
+    });
+    let mut kept: HashMap<String, String> = HashMap::new();
+    let (mut drop_remote, mut drop_local) = (BTreeSet::new(), BTreeSet::new());
+    let below = |set: &BTreeSet<String>, rel: &str| {
+        set.contains(rel) || rel.match_indices('/').any(|(i, _)| set.contains(&rel[..i]))
+    };
+    for e in order {
+        if below(&drop_remote, &e.rel) {
+            continue;
+        }
+        let key = e.rel.to_lowercase();
+        if kept.contains_key(&key) {
+            drop_remote.insert(e.rel.clone());
+            continue;
+        }
+        // The same item under a new case (renamed on either side) is synced as a rename.
+        if let Some(l) = here_lower.get(&key)
+            && *l != e.rel
+            && !synced_ids.contains(e.file_id.as_str())
+            && l.rsplit_once('/').map(|x| x.0) == e.rel.rsplit_once('/').map(|x| x.0)
+        {
+            drop_remote.insert(e.rel.clone());
+            drop_local.insert(l.clone());
+            continue;
+        }
+        kept.insert(key, e.rel.clone());
+    }
+    remote.retain(|e| !below(&drop_remote, &e.rel));
+    local.retain(|e| !below(&drop_local, &e.rel));
+    drop_remote.into_iter().chain(drop_local).collect()
 }
 
 /// Scan `root`. Symlinks are skipped (reported). Files modified in the last `settle_secs`
@@ -305,23 +373,7 @@ impl Schedule {
 
 /// This computer's UTC offset in seconds (from `date +%z`; 0 if unknown).
 pub fn local_utc_offset() -> i64 {
-    let out = std::process::Command::new("date").arg("+%z").output().ok();
-    let s = out
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .unwrap_or_default();
-    let (sign, digits) = match s.as_bytes().first() {
-        Some(b'-') => (-1, &s[1..]),
-        Some(b'+') => (1, &s[1..]),
-        _ => return 0,
-    };
-    let (h, m) = (
-        digits.get(..2).and_then(|x| x.parse::<i64>().ok()),
-        digits.get(2..4).and_then(|x| x.parse::<i64>().ok()),
-    );
-    match (h, m) {
-        (Some(h), Some(m)) => sign * (h * 3600 + m * 60),
-        _ => 0,
-    }
+    crate::platform::utc_offset()
 }
 
 /// Parse `500M`, `2G`, `100k` or a byte count.
@@ -1287,6 +1339,68 @@ mod tests {
                 "get     d/a  (5B, new on server)"
             ]
         );
+    }
+
+    /// `drop_case_twins`, then the plan: (left alone, actions).
+    fn run_ci(r: &[RemoteEntry], l: &[LocalEntry], b: &[(String, StateRow)]) -> (Vec<String>, Vec<String>) {
+        let map: BTreeMap<_, _> = b.iter().cloned().collect();
+        let (mut r, mut l) = (r.to_vec(), l.to_vec());
+        let left = drop_case_twins(&mut r, &mut l, &map);
+        (left, run(&r, &l, b, false))
+    }
+
+    #[test]
+    fn names_differing_only_in_case_never_delete_anything() {
+        let (upper, lower) = (rf("A.txt", "11", 2, "h1", 5), rf("a.txt", "9", 3, "h2", 6));
+        // First sync: the oldest is fetched, the other left alone.
+        let (left, acts) = run_ci(&[upper.clone(), lower.clone()], &[], &[]);
+        assert_eq!(left, ["A.txt"]);
+        assert_eq!(acts, ["get     a.txt  (6B, new on server)"]);
+        // Later passes: whichever is here stays, and nothing is removed on the NAS.
+        for (mine, other) in [(&upper, &lower), (&lower, &upper)] {
+            let l = lf(&mine.rel, mine.size, 50, 7);
+            let (left, acts) = run_ci(
+                &[upper.clone(), lower.clone()],
+                std::slice::from_ref(&l),
+                &[base(mine, &l)],
+            );
+            assert_eq!(left, [other.rel.as_str()]);
+            assert!(acts.is_empty(), "{acts:?}");
+        }
+        // State left by a version without this check: both recorded, one on disk.
+        let l = lf("a.txt", 6, 50, 7);
+        let b = [base(&upper, &lf("A.txt", 5, 50, 6)), base(&lower, &l)];
+        let (_, acts) = run_ci(&[upper.clone(), lower.clone()], &[l], &b);
+        assert!(acts.is_empty(), "{acts:?}");
+    }
+
+    #[test]
+    fn case_twins_folders_and_unrelated_local_names() {
+        let r = [
+            rd("Docs", "5", 1, 1),
+            rf("Docs/x", "6", 2, "h", 1),
+            rd("docs", "7", 3, 3),
+            rf("docs/y", "8", 4, "h", 1),
+        ];
+        let (left, acts) = run_ci(&r, &[], &[]);
+        assert_eq!(left, ["docs"]);
+        assert_eq!(acts, ["local   mkdir Docs/", "get     Docs/x  (1B, new on server)"]);
+        // A different file here with that name in another case: both sides are left alone.
+        let (left, acts) = run_ci(&[rf("README", "5", 1, "h", 1)], &[lf("readme", 3, 50, 7)], &[]);
+        assert_eq!(left, ["README", "readme"]);
+        assert!(acts.is_empty(), "{acts:?}");
+    }
+
+    #[test]
+    fn changing_only_the_case_is_a_rename() {
+        let (r, l) = (rf("a", "A", 2, "h", 5), lf("a", 5, 50, 9));
+        let b = [base(&r, &l)];
+        let (left, acts) = run_ci(&[rf("A", "A", 3, "h", 5)], std::slice::from_ref(&l), &b);
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(acts, ["local   mv a -> A"]);
+        let (left, acts) = run_ci(std::slice::from_ref(&r), &[lf("A", 5, 50, 9)], &b);
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(acts, ["server  mv a -> A"]);
     }
 
     #[test]

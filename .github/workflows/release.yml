@@ -4,6 +4,7 @@ name: release
 #                                File Provider extension embedded (needs Xcode's swiftc: the
 #                                macOS runner has it)
 #   sdrive-linux-x86_64.tar.gz   the sdrive CLI
+#   sdrive-windows-x86_64.zip    sdrive + sdrive-ui + sdrive-agent (preview; no on-demand files)
 # Runs when a release is published, or by hand for an existing tag.
 on:
   release:
@@ -70,8 +71,35 @@ jobs:
         with:
           name: linux
           path: sdrive-linux-x86_64.tar.gz*
+  windows:
+    runs-on: windows-latest
+    env:
+      # No Visual C++ runtime to install first.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked --features ui,windows-agent
+      - name: background task and app start
+        shell: powershell
+        run: .\tests\windows-smoke.ps1 -Bin target\release
+      - name: zip
+        shell: bash
+        run: |
+          d=sdrive-windows-x86_64
+          mkdir "$d"
+          cp target/release/{sdrive,sdrive-ui,sdrive-agent}.exe assets/SDrive.ico README.md LICENSE "$d/"
+          "$d/sdrive.exe" --version
+          7z a "$d.zip" "$d"
+          sha256sum "$d.zip" > "$d.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: sdrive-windows-x86_64.zip*
   publish:
-    needs: [macos, linux]
+    needs: [macos, linux, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,4 +110,4 @@ jobs:
       - name: attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" dist/* install.sh --clobber
+        run: gh release upload "$TAG" dist/* install.sh install.ps1 --clobber

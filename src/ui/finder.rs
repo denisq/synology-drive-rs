@@ -244,7 +244,7 @@ impl App {
                         .add_enabled(!url.is_empty(), egui::Button::new(with_icon(ph::GLOBE, "Open")))
                         .clicked()
                     {
-                        let _ = Command::new("/usr/bin/open").arg(&url).status();
+                        platform::open_url(&url);
                     }
                 });
                 ui.add_space(10.0);
@@ -427,12 +427,12 @@ impl App {
                 },
                 ("open", Ok(t)) => {
                     if let Some(p) = last_json(&t).and_then(|v| v["saved"].as_str().map(str::to_owned)) {
-                        let _ = Command::new("/usr/bin/open").arg(&p).status();
+                        platform::open_path(Path::new(&p));
                     }
                 }
                 ("save", Ok(t)) => {
                     if let Some(p) = last_json(&t).and_then(|v| v["saved"].as_str().map(str::to_owned)) {
-                        let _ = Command::new("/usr/bin/open").args(["-R", &p]).status();
+                        platform::reveal(Path::new(&p));
                         self.toast = Some((format!("Saved to {}", tilde(Path::new(&p))), false, Instant::now()));
                     }
                 }
@@ -545,7 +545,7 @@ impl App {
                         .corner_radius(8)
                         .inner_margin(egui::Margin::same(10))
                         .show(ui, |ui| {
-                            ui.label(format!("Restore the version saved {when}? It becomes the current version on the NAS (and on every Mac that syncs it)."));
+                            ui.label(format!("Restore the version saved {when}? It becomes the current version on the NAS (and on every computer that syncs it)."));
                             ui.horizontal(|ui| {
                                 if ui.add(primary("Restore")).clicked() {
                                     run = Some((

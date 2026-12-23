@@ -93,7 +93,8 @@ pub fn spawn_remote(mut client: Client, remote: String, view_id: u64, tx: Sender
                             matches!(io.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
                         })
                     }) || text.contains("os error 35")
-                        || text.contains("os error 60")
+                        || text.contains("os error 60)")
+                        || text.contains("os error 10060)")
                         || text.contains("Resource temporarily unavailable")
                         || text.contains("timed out");
                     if !timed_out {

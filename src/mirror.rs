@@ -69,6 +69,11 @@ pub fn safe_rel(rel: &str) -> Result<()> {
     {
         bail!("unsafe path component in {rel:?}");
     }
+    if cfg!(windows)
+        && let Some(why) = rel.split('/').find_map(crate::platform::bad_windows_name)
+    {
+        bail!("{rel:?} has {why}");
+    }
     let first = rel.split('/').next().unwrap_or("");
     if first == STATE_DIR || first == TRASH_DIR {
         bail!("{rel:?} collides with the mirror's reserved folder {first}");
@@ -130,6 +135,21 @@ pub fn check_destination(dest: &Path, remote_root: &str, policy: &DestPolicy) ->
     }
     if d.starts_with(home.join("Library")) {
         bail!("refusing to write under ~/Library (that includes the official CloudStorage folder)");
+    }
+    #[cfg(windows)]
+    for p in [
+        Some(home.join("AppData")),
+        std::env::var_os("SystemRoot").map(PathBuf::from),
+        std::env::var_os("ProgramFiles").map(PathBuf::from),
+        std::env::var_os("ProgramFiles(x86)").map(PathBuf::from),
+        std::env::var_os("ProgramData").map(PathBuf::from),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if d.starts_with(normalize(&p)) {
+            bail!("refusing to write under {}", crate::platform::native(&p).display());
+        }
     }
     for f in &policy.forbidden {
         let f = normalize(f);
@@ -669,10 +689,7 @@ pub fn unix_secs(t: SystemTime) -> u64 {
 
 pub fn local_info(dest: &Path, rel: &str) -> Option<LocalInfo> {
     let m = fs::symlink_metadata(dest.join(rel)).ok()?;
-    #[cfg(unix)]
-    let inode = std::os::unix::fs::MetadataExt::ino(&m);
-    #[cfg(not(unix))]
-    let inode = 0;
+    let inode = crate::platform::file_id(&dest.join(rel), &m);
     Some(LocalInfo {
         is_dir: m.is_dir(),
         size: m.len(),
@@ -960,7 +977,11 @@ impl Mirror<'_> {
             return Ok(false);
         }
         let dst = self.path(to);
-        if fs::symlink_metadata(&dst).is_ok() {
+        // Only the case changed (`a` -> `A`): on most Mac and Windows disks `to` is `from` itself.
+        let itself = to.to_lowercase() == from.to_lowercase()
+            && l.inode != 0
+            && local_info(&self.dest, to).is_some_and(|t| t.inode == l.inode);
+        if !itself && fs::symlink_metadata(&dst).is_ok() {
             self.trash(to, "replaced by a moved item", out)?;
         }
         if let Some(parent) = dst.parent() {
