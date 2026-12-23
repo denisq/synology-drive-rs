@@ -1,6 +1,6 @@
 [package]
 name = "synology-drive-rs"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Unofficial Synology Drive client for macOS, Windows and Linux: two-way sync, backups and on-demand files (reverse-engineered protocol)"
 license = "MIT"

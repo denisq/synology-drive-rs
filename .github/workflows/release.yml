@@ -111,6 +111,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/* install.sh install.ps1 --clobber
+      # Publish as a pre-release: it becomes "latest" (what the installers fetch) only now that
+      # every file is there.
+      - name: make it the latest release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$TAG" --prerelease=false --latest
   check-windows-install:
     needs: publish
     runs-on: windows-latest

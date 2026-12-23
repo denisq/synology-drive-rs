@@ -431,6 +431,7 @@ Replies carry `error: {code, reason, action}` **[live]**. Codes seen live:
 | `0x8004` (32772) | `Repeated download request, are you download hash-mismatch?` | same file downloaded again too soon, or the offered hash equals the server's |
 | `0xb001` (45057) | `invalid resume_token` | resume token unknown or already used |
 | `0x6003` (24579) | `conflict version file` | upload with a stale base and an older mtime |
+| `0x6004` (24580) | `conflict node case` | upload next to an item whose name differs only in upper/lower case (*live*); renaming an item to another case of its own name is allowed |
 | `0xa001` (40961) | `No such entry` | rename/remove of a missing path |
 | `0xa002` (40962) | `Object has been modified` | rename/remove with a stale `sync_id`/`max_id` |
 

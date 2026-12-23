@@ -68,7 +68,9 @@ pub fn case_insensitive(dest: &Path) -> bool {
 
 /// On a disk that cannot hold both `A.txt` and `a.txt`, keep one of each such pair and leave the
 /// rest alone on both sides. Without this the second download replaces the first, whose name is
-/// then missing here, and the next pass would delete it on the NAS.
+/// then missing here, and the next pass would delete it on the NAS. Drive itself refuses to
+/// create such pairs (0x6004 `conflict node case`), so this only guards against ones that got
+/// on the NAS another way.
 ///
 /// Kept: the item that is already synced or present here under exactly that name, else the
 /// oldest on the NAS. When an unrelated local item has the same name in another case, neither
