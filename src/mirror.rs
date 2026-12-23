@@ -1500,6 +1500,7 @@ mod tests {
         // a second item with the same name gets a suffix
         fs::create_dir_all(dest.join("d")).unwrap();
         assert_eq!(unique(dst.clone()), PathBuf::from(format!("{}.1", dst.display())));
+        drop(db); // Windows does not delete open files
         fs::remove_dir_all(&dest).unwrap();
     }
 }

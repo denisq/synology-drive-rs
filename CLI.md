@@ -60,7 +60,7 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 
 | command | status | description |
 |---|---|---|
-| `sdrive login [--host H] [--port 6690] [--user U] [--otp CODE] [--accept-cert]` | now | Password login (`auth`). Shows the NAS certificate and asks to pin it (accepted automatically if it matches the official client's pin). Stores the token in the Keychain (macOS, via `security -i` on stdin) or Secret Service (Linux, `secret-tool`); settings in `~/.config/synology-drive-rs/profile.json`. |
+| `sdrive login [--host H] [--port 6690] [--user U] [--otp CODE] [--accept-cert]` | now | Password login (`auth`). Shows the NAS certificate and asks to pin it (accepted automatically if it matches the official client's pin). Stores the token in the Keychain (macOS, via `security -i` on stdin) or Secret Service (Linux, `secret-tool`) or Credential Manager (Windows); settings in `~/.config/synology-drive-rs/profile.json` (Windows: `%APPDATA%\synology-drive-rs`). |
 | `sdrive logout` | now | Forget the local token and profile. *(planned: also end the session on the server)* |
 | `sdrive info` | now | Server name, Drive Server and DSM versions, user, My Drive journal head, team folders. |
 | `sdrive doctor` | P2 | Connectivity and TLS check, certificate change detection, clock skew, QuickConnect vs LAN path, official client's health (same facts as `status`). |
@@ -113,7 +113,7 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 | `sdrive sync LOCAL REMOTE [--dry-run] [--conflict keep-both\|newer\|server\|local] [--watch] [--max-deletes N] [--init-existing]` | **now** | Two-way sync, three-way merge against sdrive's own state DB (`LOCAL/.sdrive/state.sqlite`). Renames are replayed as renames (server: file id; local: inode). Conflicts keep both by default (`name (conflict <host> <date>).ext` on both sides). A delete never wins over an edit made on the other side. Local deletions go to `LOCAL/.trash/<run>/`, server deletions to the Drive recycle bin. Files changed in the last `--settle` seconds wait for the next run. `--watch` re-syncs on any change (polling). |
 | `sdrive sync status [PAIR]` | P3 | Truthful per-pair state: cursor vs head, local scan backlog, conflicts. |
 | `sync … --exclude PATH\|PATTERN … --max-size SIZE --direction two-way\|download-only\|upload-only --keep-on-nas` | **now** | Selective sync per pair. `--exclude /Photos` or `Photos/2019` skips a path from the pair's root, `--exclude '*.mov'` or `node_modules` a name at any depth; skipped items are left alone on both sides (never deleted). `--max-size 2G` skips bigger files. `--direction` limits which way changes flow; `--keep-on-nas` keeps files on the NAS when they are deleted locally. The same flags work on `service install`. |
-| `sdrive service install LOCAL REMOTE [--interval S] [--conflict …] [--max-deletes N] [filters]` / `list` / `sync LOCAL` / `logs LOCAL` / `uninstall LOCAL` | **now** | Runs `sync LOCAL REMOTE --watch` in the background: a launchd agent on macOS (`~/Library/LaunchAgents/io.github.denisq.sdrive.<folder>-<hash>.plist`, restarted at login and on crash, low-priority I/O, log in `~/Library/Logs/sdrive/`), a `systemd --user` unit on Linux (untested). `install` validates the pair with a dry run first and refuses a cargo `target/` binary; installing again over an existing pair changes its options. `sync LOCAL` asks the running agent for a full pass at once (it watches `LOCAL/.sdrive/wake`), without a restart. `list` shows the agent state, last check, last sync result and last error (exit 2 if something is wrong). |
+| `sdrive service install LOCAL REMOTE [--interval S] [--conflict …] [--max-deletes N] [filters]` / `list` / `sync LOCAL` / `logs LOCAL` / `uninstall LOCAL` | **now** | Runs `sync LOCAL REMOTE --watch` in the background: a launchd agent on macOS (`~/Library/LaunchAgents/io.github.denisq.sdrive.<folder>-<hash>.plist`, restarted at login and on crash, low-priority I/O, log in `~/Library/Logs/sdrive/`), a `systemd --user` unit on Linux (untested), and on Windows `sdrive-agent.exe`, started at login from the user's `Run` registry key (log in `%LOCALAPPDATA%\sdrive\logs`). `install` validates the pair with a dry run first and refuses a cargo `target/` binary; installing again over an existing pair changes its options. `sync LOCAL` asks the running agent for a full pass at once (it watches `LOCAL/.sdrive/wake`), without a restart. `list` shows the agent state, last check, last sync result and last error (exit 2 if something is wrong). |
 
 ### Debugging
 
@@ -195,7 +195,7 @@ it runs a full pass as soon as the connection is back, and a dead connection is 
 ~/.config/synology-drive-rs/profile.json   host, port, user, device uuid, certificate pin
 ~/.config/synology-drive-rs/pairs.toml     sync pairs, filters, conflict policy      (P3)
 ~/.local/state/synology-drive-rs/<pair>/   sdrive's own journal cursor + base-state DB  (P2/P3)
-Keychain / Secret Service                  session token (service "synology-drive-rs")
+Keychain / Secret Service / Credential Manager   session token (service "synology-drive-rs")
 ```
 
 ## Safety rules built into phase 1

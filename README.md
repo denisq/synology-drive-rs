@@ -65,8 +65,8 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
   … a "processing N files" message can be stale. Trust the cursors above instead.
 ```
 
-- `login` / `logout`: password login; the session token goes to the macOS Keychain (or Linux
-  Secret Service). Your password is never stored. Several **NAS connections** (`--nas NAME`):
+- `login` / `logout`: password login; the session token goes to the macOS Keychain (or Windows
+  Credential Manager, or Linux Secret Service). Your password is never stored. Several **NAS connections** (`--nas NAME`):
   each sync task uses its own, so tasks can sync with different NASes or accounts.
 - `info`, `ls`, `stat`: browse your home space (`home/...`, "My Drive") and team folders
   (`<team folder>/...`).
@@ -125,8 +125,25 @@ Extensions → File Providers. Run the same line again to update.
 The app is not notarized by Apple (no paid developer account), so it is installed with `curl`,
 which macOS does not quarantine. If you download `sdrive-macos.tar.gz` with a browser instead,
 clear the quarantine before running it: `xattr -dr com.apple.quarantine sdrive-macos`, then
-`./sdrive-macos/sdrive app install`. Linux: `sdrive-linux-x86_64.tar.gz` holds the CLI only
-(sync, backup and pull work; the desktop app and on-demand files are macOS only).
+`./sdrive-macos/sdrive app install`.
+
+**Windows 10/11, 64-bit (preview):** one line in PowerShell, no administrator rights:
+
+```powershell
+irm https://github.com/denisq/synology-drive-rs/releases/latest/download/install.ps1 | iex
+```
+
+It installs the tray app, the `sdrive` command and the background agent in
+`%LOCALAPPDATA%\Programs\SDrive` and adds SDrive to the Start menu. Sync, backup, restore and
+several NAS connections are there; **on-demand files, links and the version browser are not**
+(they rest on macOS's File Provider), nor is the official-client diagnosis. The port is checked
+by automated tests on Windows, but **has not yet synced with a real NAS there**: start with a
+folder that does not matter, and please report what you find. The programs are not signed, so
+Windows SmartScreen may warn if you download `sdrive-windows-x86_64.zip` with a browser. Names
+Windows cannot store (such as `a:b` or `notes.`) are left alone on the NAS and noted in the log.
+
+**Linux:** `sdrive-linux-x86_64.tar.gz` holds the CLI only (sync, backup and pull work; the
+desktop app and on-demand files are not available).
 
 **From source:** needs [Rust](https://rustup.rs) (stable, edition 2024).
 
@@ -135,6 +152,7 @@ git clone https://github.com/denisq/synology-drive-rs && cd synology-drive-rs
 cargo install --path .                 # the CLI `sdrive`, into ~/.cargo/bin
 cargo install --path . --features ui   # also the desktop app `sdrive-ui`
 sdrive app install                     # macOS: ~/Applications/SDrive.app (menu bar + agent)
+# Windows: cargo install --path . --features ui,windows-agent
 cargo test
 ```
 
