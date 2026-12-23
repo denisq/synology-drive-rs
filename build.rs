@@ -23,6 +23,14 @@ fn main() {
         build.push_str("-dirty");
     }
     println!("cargo:rustc-env=SDRIVE_BUILD={build}");
+    // Windows gives the main thread 1 MB of stack, too little for `sdrive`; macOS and Linux: 8 MB.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let arg = match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+            Ok("msvc") => "/STACK:8388608",
+            _ => "-Wl,--stack,8388608",
+        };
+        println!("cargo:rustc-link-arg-bins={arg}");
+    }
     println!("cargo:rerun-if-changed=macos/fileprovider/Extension.swift");
     println!("cargo:rerun-if-changed=macos/fileprovider/Host.swift");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") || std::env::var_os("SDRIVE_NO_SWIFT").is_some() {
