@@ -8,7 +8,6 @@ $tmp = Join-Path ([IO.Path]::GetTempPath()) ("sdrive-smoke-" + $PID)
 New-Item -ItemType Directory "$tmp\bin", "$tmp\config\synology-drive-rs", "$tmp\folder" | Out-Null
 $env:XDG_CONFIG_HOME = "$tmp\config"
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$label = 'io.github.denisq.sdrive.smoke-00000000'
 function Check($what, $ok) { if (-not $ok) { throw "FAILED: $what" }; Write-Host "ok: $what" }
 function Waiters { @(Get-Process sdrive -ErrorAction SilentlyContinue | Where-Object Path -eq "$tmp\bin\sdrive.exe") }
 function Agents { @(Get-Process sdrive-agent -ErrorAction SilentlyContinue) }
@@ -19,15 +18,19 @@ function Wait-For($what, [scriptblock]$cond) {
 # Windows PowerShell turns every stderr line of a program into an error: collect them as text.
 function Sdrive {
     $ErrorActionPreference = 'Continue'
-    & "$Bin\sdrive.exe" @args 2>&1 | ForEach-Object { "$_" }
+    & "$Bin\sdrive.exe" @args 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable text
     # `service list` says 2 when a task has a problem (here: it never synced).
-    if ($LASTEXITCODE -and -not ($args[1] -eq 'list' -and $LASTEXITCODE -eq 2)) { throw "sdrive $args failed ($LASTEXITCODE)" }
+    if ($LASTEXITCODE -and -not ($args[1] -eq 'list' -and $LASTEXITCODE -eq 2)) { throw "sdrive $args failed ($LASTEXITCODE): $text" }
 }
 try {
     Set-Content "$tmp\wait.rs" 'fn main() { println!("waiting"); std::thread::sleep(std::time::Duration::from_secs(600)) }'
     rustc -o "$tmp\bin\sdrive.exe" "$tmp\wait.rs"
     Check 'test program built' ($LASTEXITCODE -eq 0)
     Copy-Item "$Bin\sdrive-agent.exe" "$tmp\bin"
+    # A task's label holds a hash of its folder: the error for an unknown folder names it.
+    $label = try { Sdrive service pause "$tmp\folder" } catch { "$_" }
+    $label = [regex]::Match("$label", 'io\.github\.denisq\.sdrive\.folder-[0-9a-f]{8}').Value
+    Check "label $label" ($label -ne '')
     $spec = @{ $label = @{ label = $label; local = "$tmp\folder"; remote = '/mydrive/x'; interval = 30
         conflict = 'keep-both'; max_deletes = 20; write_roots = @('/mydrive/x'); binary = "$tmp\bin\sdrive.exe"; paused = $true } }
     # No byte-order mark: Windows PowerShell's own -Encoding UTF8 adds one.
@@ -73,7 +76,7 @@ try {
     Check 'a second start hands over to the first' ($second.WaitForExit(10000) -and -not $ui.HasExited)
     Sdrive service uninstall "$tmp\folder"
 } finally {
-    Remove-ItemProperty $runKey -Name $label -ErrorAction SilentlyContinue
+    if ($label) { Remove-ItemProperty $runKey -Name $label -ErrorAction SilentlyContinue }
     if ($ui -and -not $ui.HasExited) { Stop-Process -Id $ui.Id -Force }
     Agents | Stop-Process -Force -ErrorAction SilentlyContinue
     Waiters | Stop-Process -Force -ErrorAction SilentlyContinue

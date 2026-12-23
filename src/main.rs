@@ -1626,11 +1626,12 @@ fn dest_policy(allow_any: bool) -> DestPolicy {
 }
 
 fn absolute(p: &std::path::Path) -> Result<std::path::PathBuf> {
-    Ok(if p.is_absolute() {
+    let p = if p.is_absolute() {
         p.to_path_buf()
     } else {
         std::env::current_dir()?.join(p)
-    })
+    };
+    Ok(synology_drive_rs::platform::native(&p))
 }
 
 fn run_id() -> String {
@@ -2944,7 +2945,7 @@ fn service_cmd(cli: &Cli, cmd: &ServiceCmd) -> Result<i32> {
             let local = absolute(local)?;
             let label = service::label_for(&local);
             if !service::registry()?.contains_key(&label) {
-                bail!("no background sync installed for {}", local.display());
+                bail!("no background sync installed for {} ({label})", local.display());
             }
             let what = match cmd {
                 ServiceCmd::Pause { .. } => {
