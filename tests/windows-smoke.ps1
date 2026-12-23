@@ -16,7 +16,13 @@ function Wait-For($what, [scriptblock]$cond) {
     foreach ($i in 1..40) { if (& $cond) { break }; Start-Sleep -Milliseconds 250 }
     Check $what (& $cond)
 }
-function Sdrive { & "$Bin\sdrive.exe" @args; if ($LASTEXITCODE) { throw "sdrive $args failed ($LASTEXITCODE)" } }
+# Windows PowerShell turns every stderr line of a program into an error: collect them as text.
+function Sdrive {
+    $ErrorActionPreference = 'Continue'
+    & "$Bin\sdrive.exe" @args 2>&1 | ForEach-Object { "$_" }
+    # `service list` says 2 when a task has a problem (here: it never synced).
+    if ($LASTEXITCODE -and -not ($args[1] -eq 'list' -and $LASTEXITCODE -eq 2)) { throw "sdrive $args failed ($LASTEXITCODE)" }
+}
 try {
     Set-Content "$tmp\wait.rs" 'fn main() { println!("waiting"); std::thread::sleep(std::time::Duration::from_secs(600)) }'
     rustc -o "$tmp\bin\sdrive.exe" "$tmp\wait.rs"
@@ -29,7 +35,7 @@ try {
 
     # Captured output, like the app does it: must return although the agent keeps running.
     $t = Get-Date
-    $out = Sdrive service resume "$tmp\folder" 2>&1 | Out-String
+    $out = Sdrive service resume "$tmp\folder" | Out-String
     Write-Host $out
     Check 'resume returns' (((Get-Date) - $t).TotalSeconds -lt 20)
     Wait-For 'agent and sync process run' { (Agents).Count -eq 1 -and (Waiters).Count -eq 1 }

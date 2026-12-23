@@ -111,3 +111,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/* install.sh install.ps1 --clobber
+  check-windows-install:
+    needs: publish
+    runs-on: windows-latest
+    steps:
+      - name: install.ps1 from the latest release, twice (install, then update)
+        shell: powershell
+        run: |
+          foreach ($i in 1, 2) { irm https://github.com/denisq/synology-drive-rs/releases/latest/download/install.ps1 | iex }
+          $d = "$env:LOCALAPPDATA\Programs\SDrive"
+          & "$d\sdrive.exe" --version
+          foreach ($f in 'sdrive-ui.exe', 'sdrive-agent.exe', 'SDrive.ico') { if (-not (Test-Path "$d\$f")) { throw "$f is missing" } }
+          if (-not (Test-Path "$([Environment]::GetFolderPath('Programs'))\SDrive.lnk")) { throw 'no Start menu shortcut' }
