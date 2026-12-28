@@ -101,7 +101,7 @@ Tray counter: the UI could not read the syncing counts from the File Provider ex
   `sync` (a full pass now, no restart).
 - **Desktop app** (`sdrive-ui`, installed as `~/Applications/SDrive.app` by `sdrive app install`):
   a menu-bar icon with the state and the last synced files, sync tasks with live status, *Sync
-  now*, pause/resume, task options (direction, folders to sync, skip patterns, size limit), the
+  now*, pause/resume, a folder browser for the NAS, task options (direction, folders to sync, skip patterns, size limit), the
   activity log, the official-client diagnosis with a "Copy report" button, and login. Every
   action goes through the `sdrive` CLI and its safety rules.
 - `--json` on every command, exit codes for scripts (see [CLI.md](CLI.md)).

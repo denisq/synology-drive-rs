@@ -596,6 +596,17 @@ impl Client {
 
     /// List one directory (Drive path such as `/mydrive/Documents`), following offset pagination.
     pub fn list_dir(&mut self, path: &str) -> Result<Vec<Node>> {
+        self.list(path, false)
+    }
+
+    /// The folders directly in a folder.
+    pub fn list_folders(&mut self, path: &str) -> Result<Vec<Node>> {
+        let mut v = self.list(path, true)?;
+        v.retain(Node::is_dir);
+        Ok(v)
+    }
+
+    fn list(&mut self, path: &str, dirs_only: bool) -> Result<Vec<Node>> {
         const PAGE: u64 = 1000; // note: `limit: 0` returns an empty page, not "everything"
         let mut out = Vec::new();
         loop {
@@ -603,7 +614,7 @@ impl Client {
                 "list",
                 pmap! {
                     "path" => path,
-                    "list_dir_only" => false,
+                    "list_dir_only" => dirs_only,
                     "merge_local" => false,
                     "search_criteria" => pmap! {
                         "offset" => out.len() as u64, "limit" => PAGE, "sort_by" => "name", "sort_direction" => "asc",

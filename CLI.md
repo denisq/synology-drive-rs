@@ -70,6 +70,7 @@ sync); **P3** = needs upload / two-way sync; **P4** = GUI era.
 | command | status | description |
 |---|---|---|
 | `sdrive ls [PATH] [-l] [--bytes]` | now | List a folder (paginates through `total_count`). `-l`: type, size, mtime (UTC), sync id. |
+| `sdrive browse` | now | For the app's folder browser: keeps one connection, reads a NAS path per line on stdin and answers one JSON line each (`{"path","folders":[{"name","path","can_sync"}]}` or `{"path","error"}`). An empty line lists My Drive and the team folders. |
 | `sdrive stat PATH` | now | One node: size, mtime, sync id, file id, MD5, privilege, lock. |
 | `sdrive tree PATH [--depth N]` | P2 | Recursive listing (uses `list_sync_to_device` when available). |
 | `sdrive find PATH --name GLOB --newer DATE` | P2 | Server-side `search_file`. |

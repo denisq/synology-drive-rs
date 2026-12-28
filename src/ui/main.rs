@@ -7,6 +7,7 @@
 // No console window on Windows.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod browse;
 mod finder;
 mod tray;
 
@@ -818,6 +819,9 @@ struct RestoreForm {
 
 /// The "new sync task" form, also used to change an existing task's options.
 struct AddForm {
+    /// Lists NAS folders for "Choose…"; started with the form, so it is connected by the time it
+    /// is needed. `Err`: it could not start.
+    browser: Option<Result<browse::NasBrowser, String>>,
     /// Changing an installed task (folders fixed).
     editing: bool,
     /// A backup task (this Mac -> NAS, nothing deleted on the NAS) instead of a sync.
@@ -859,6 +863,7 @@ impl AddForm {
             backup: false,
             ondemand: false,
             od_name: String::new(),
+            browser: None,
             when: When::Continuous,
             daily_at: "03:00".into(),
             nas: String::new(),
@@ -921,6 +926,62 @@ impl AddForm {
             Vec::new()
         } else {
             vec!["--nas".into(), self.nas.clone()]
+        }
+    }
+
+    /// The "Folder on the NAS" field with its folder browser.
+    fn remote_field(&mut self, ui: &mut egui::Ui) {
+        let before = self.remote.clone();
+        ui.add_enabled_ui(!self.editing, |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.remote)
+                        .hint_text("home/… or <team folder>/…")
+                        .desired_width(330.0),
+                );
+                if ui.button("Choose…").clicked() {
+                    if let Some(Ok(b)) = &mut self.browser
+                        && b.ended()
+                    {
+                        self.browser = None;
+                    }
+                    self.start_browser(ui.ctx());
+                    if let Some(Ok(b)) = &mut self.browser {
+                        b.show_at(&self.remote);
+                    }
+                }
+            });
+        });
+        if let Some(Err(e)) = &self.browser {
+            ui.end_row();
+            ui.label("");
+            ui.label(RichText::new(e).color(pal(ui).red));
+        }
+        self.remote_changed(&before);
+    }
+
+    /// Start listing the NAS of the chosen connection (again, when the connection changed).
+    fn start_browser(&mut self, ctx: &egui::Context) {
+        let nas = self.nas_args();
+        let current = match &self.browser {
+            Some(Ok(b)) => b.nas == nas,
+            Some(Err(_)) => true,
+            None => false,
+        };
+        if !current {
+            self.browser = Some(browse::NasBrowser::start(nas, ctx));
+        }
+    }
+
+    /// Another NAS folder: its subfolder choices start over, and a name nobody typed follows it.
+    fn remote_changed(&mut self, before: &str) {
+        if self.remote == before {
+            return;
+        }
+        self.folders = None;
+        self.unchecked.clear();
+        if self.od_name == browse::od_name(before) {
+            self.od_name = browse::od_name(&self.remote);
         }
     }
 
@@ -1066,7 +1127,7 @@ impl App {
             fixed_name: false,
             just_done: false,
         };
-        // SDRIVE_UI_PAGE=activity|official|account|add opens that page (handy for screenshots).
+        // SDRIVE_UI_PAGE=activity|official|account|add|browse opens that page (handy for screenshots).
         let start = std::env::var("SDRIVE_UI_PAGE").unwrap_or_default();
         let page = match start.as_str() {
             "activity" => Page::Activity,
@@ -1111,8 +1172,15 @@ impl App {
             app.official_running = true;
             spawn_cli(vec!["status".into()], None, app.official.clone(), ctx.clone());
         }
-        if start == "add" {
-            app.add = Some(AddForm::new(None));
+        if start == "add" || start == "browse" {
+            let mut f = AddForm::new(None);
+            if start == "browse" {
+                f.start_browser(&cc.egui_ctx);
+                if let Some(Ok(b)) = &mut f.browser {
+                    b.show_at(&f.remote);
+                }
+            }
+            app.add = Some(f);
         }
         if std::env::args().any(|a| a == "--hidden") {
             if app.tray.is_some() {
@@ -2042,6 +2110,9 @@ impl App {
                     .unwrap_or_default())
             }));
         }
+        if !f.editing {
+            f.start_browser(ctx);
+        }
         let m = egui::Modal::new(egui::Id::unique("add_task"))
             .frame(egui::Frame::popup(&ctx.global_style()).inner_margin(egui::Margin::same(20)).corner_radius(12))
             .show(ctx, |ui| {
@@ -2094,11 +2165,11 @@ impl App {
                             ui.end_row();
                         }
                         ui.label("Folder on the NAS");
-                        ui.add(egui::TextEdit::singleline(&mut f.remote).hint_text("home/… or <team folder>/…").desired_width(330.0));
+                        f.remote_field(ui);
                         ui.end_row();
                         ui.label("Name in Finder");
                         if f.od_name.is_empty() {
-                            f.od_name = f.remote.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_owned();
+                            f.od_name = browse::od_name(&f.remote);
                         }
                         ui.add(egui::TextEdit::singleline(&mut f.od_name).hint_text("letters, digits, - or _").desired_width(200.0));
                         ui.end_row();
@@ -2136,10 +2207,7 @@ impl App {
                         ui.end_row();
                     }
                     ui.label("Folder on the NAS");
-                    ui.add_enabled(
-                        !f.editing,
-                        egui::TextEdit::singleline(&mut f.remote).hint_text("home/… or <team folder>/…").desired_width(330.0),
-                    );
+                    f.remote_field(ui);
                     ui.end_row();
                     if f.backup {
                         ui.label("When");
@@ -2307,7 +2375,16 @@ impl App {
                     }
                 });
             });
-        if close || (m.should_close() && !f.running) {
+        // Drawn after the form, so on top of it.
+        let mut in_browser = false;
+        if let Some(Ok(b)) = &mut f.browser {
+            in_browser = b.open;
+            if let Some(path) = b.window(ctx) {
+                let before = std::mem::replace(&mut f.remote, path);
+                f.remote_changed(&before);
+            }
+        }
+        if close || (m.should_close() && !f.running && !in_browser) {
             if f.result.lock().unwrap().as_ref().is_some_and(Result::is_ok) {
                 let msg = if f.editing {
                     "Options saved; the task restarted"

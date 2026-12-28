@@ -94,6 +94,9 @@ enum Cmd {
         #[arg(long)]
         bytes: bool,
     },
+    /// List folders over one connection (used by the app's folder browser): reads one NAS path per
+    /// line on stdin, answers one JSON line each. An empty line lists My Drive and the team folders.
+    Browse,
     /// Show metadata of one file or folder.
     Stat { path: String },
     /// Show server-side changes after a sync id (the Drive change journal).
@@ -698,6 +701,7 @@ fn run(cli: &Cli) -> Result<i32> {
         }
         Cmd::Info => info(cli),
         Cmd::Ls { path, long, bytes } => ls(cli, path, *long, *bytes),
+        Cmd::Browse => browse(cli),
         Cmd::Stat { path } => {
             let mut s = connect(cli)?;
             let node = s.client.stat(&drive_path(path))?;
@@ -1164,6 +1168,58 @@ fn ls(cli: &Cli, path: &str, long: bool, bytes: bool) -> Result<i32> {
             nodes.len() - files,
             fmt::size(total)
         );
+    }
+    Ok(EXIT_OK)
+}
+
+/// The folders in `path`; "" = the places that can be synced: My Drive and the team folders.
+fn browse_folder(c: &mut Client, path: &str) -> Result<Vec<serde_json::Value>> {
+    if path.is_empty() {
+        let mut out = vec![json!({ "name": "My Drive", "path": "home", "can_sync": true })];
+        for v in c.team_folders_all()? {
+            out.push(json!({ "name": v.name, "path": v.name, "can_sync": v.can_sync }));
+        }
+        return Ok(out);
+    }
+    let p = drive_path(path);
+    let parent = shown(&p);
+    Ok(c.list_folders(&p)?
+        .iter()
+        .map(|n| json!({ "name": n.name, "path": format!("{parent}/{}", n.name), "can_sync": true }))
+        .collect())
+}
+
+/// Connecting takes seconds away from home, a listing does not: keep one connection for all.
+fn browse(cli: &Cli) -> Result<i32> {
+    use std::io::{BufRead, Write};
+    let mut session: Option<Client> = connect(cli).ok().map(|s| s.client);
+    for line in std::io::stdin().lock().lines() {
+        let path = line?.trim().trim_matches('/').to_owned();
+        let mut answer = Err(anyhow::anyhow!("not connected"));
+        // A connection that broke (sleep, another network) is opened again once.
+        for _ in 0..2 {
+            if session.is_none() {
+                match connect(cli) {
+                    Ok(s) => session = Some(s.client),
+                    Err(e) => {
+                        answer = Err(e);
+                        break;
+                    }
+                }
+            }
+            answer = browse_folder(session.as_mut().unwrap(), &path);
+            match &answer {
+                Err(e) if !e.chain().any(|c| c.is::<channel::ServerError>()) => session = None,
+                _ => break,
+            }
+        }
+        let reply = match answer {
+            Ok(f) => json!({ "path": path, "folders": f }),
+            Err(e) => json!({ "path": path, "error": format!("{e:#}") }),
+        };
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{reply}")?;
+        out.flush()?;
     }
     Ok(EXIT_OK)
 }
