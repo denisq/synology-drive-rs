@@ -14,13 +14,19 @@ on:
       tag:
         description: Existing release tag to (re)build, e.g. v0.1.0
         required: true
+      latest:
+        description: Make it the latest release once its files are attached
+        type: boolean
+        default: false
 permissions:
   contents: write
 env:
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
 jobs:
   macos:
-    runs-on: macos-latest
+    # Both architectures are built here either way; GitHub's Apple Silicon runners are often out of
+    # capacity (jobs dropped after 15 minutes), the Intel ones are a separate pool.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
         with:
@@ -114,12 +120,13 @@ jobs:
       # Publish as a pre-release: it becomes "latest" (what the installers fetch) only now that
       # every file is there.
       - name: make it the latest release
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || inputs.latest
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release edit "$TAG" --prerelease=false --latest
   check-windows-install:
     needs: publish
+    if: github.event_name == 'release' || inputs.latest
     runs-on: windows-latest
     steps:
       - name: install.ps1 from the latest release, twice (install, then update)
